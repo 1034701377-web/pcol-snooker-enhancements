@@ -4,3 +4,6 @@ node_modules/
 outputs/*.png
 outputs/*.jpg
 outputs/*.json
+.local/
+.env
+.env.*

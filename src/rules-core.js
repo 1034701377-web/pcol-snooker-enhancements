@@ -1,15 +1,15 @@
 /* PCOL rule helpers. x/z are cloth coordinates; y is height. No game mutation.
- * WPBSA 2024-25: definitions 17/20, play 3/7/8/11/12.
+ * WPBSA 2024-25: definitions 17/20/21, play 3/4/7/8/11/12/14.
  * https://wpbsa.com/wp-content/uploads/2198_WPBSA-Rulebook-2024-25.pdf
  */
 const PCOLCore = (() => {
   'use strict';
   const RADIUS = 0.02625;
   const RED = 2, COLOUR_ALL = 252;
-  const FOUL = Object.freeze({MISS:1, FIRST_HIT:2, POTTING:4, CUE_POTTED:8, OFF_TABLE:16, JUMP:32, FREE_BALL_SNOOKER:64, PUSH:128});
-  // This engine admits resting sphere contacts within ~0.01 mm of tangency.
-  // Do not classify visibly near balls as touching merely to ease a shot.
-  const TOUCH_EPS = 1e-5;
+  const FOUL = Object.freeze({MISS:1, FIRST_HIT:2, POTTING:4, CUE_POTTED:8, OFF_TABLE:16, JUMP:32, FREE_BALL_SNOOKER:64, PUSH:128, DOUBLE_HIT:256});
+  // Referee tolerance: the observed 0.188 mm resting gap counts as touching.
+  // Keep physical spotting clearance independent of this judgement tolerance.
+  const CONTACT_EPS = 1e-5, TOUCH_EPS = 2e-4;
   const unique = a => [...new Set(a)];
   const radius = (b, fallback = RADIUS) => b.r > 0 ? b.r : fallback;
   const hypot2 = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
@@ -22,7 +22,7 @@ const PCOLCore = (() => {
     const intervals=[];
     for(const b of balls){
       if(!active(b)||b.i===pink.i)continue;
-      const rr=radius(pink)+radius(b)+2*TOUCH_EPS;
+      const rr=radius(pink)+radius(b)+2*CONTACT_EPS;
       const across=(b.y-pink.y)**2+(b.z-pink.z)**2;
       if(across>=rr*rr)continue;
       const half=Math.sqrt(rr*rr-across);
@@ -68,12 +68,34 @@ const PCOLCore = (() => {
   }
 
   // User-requested optional concession threshold, not a mandatory match rule.
-  function concessionStatus({balls, ballOn, scores, playerIndex, freeBall = false, threshold = 20}) {
+  function concessionStatus({balls, ballOn, scores, playerIndex, freeBall = false, threshold = 1}) {
     const maximum = remainingPoints(balls,ballOn,{freeBall});
     const valid = scores.length === 2 && (playerIndex === 0 || playerIndex === 1) && ballOn > 0 && ballOn !== 65535;
     const deficit = valid ? scores[1-playerIndex]-scores[playerIndex] : 0;
     const excess = deficit-maximum;
     return {eligible:valid && excess >= threshold,playerIndex,remaining:maximum,deficit,excess,threshold};
+  }
+
+  /** User-customised early finish, separate from the official final-black rule.
+   * Supply settled post-stroke balls/scores, including foul penalties and respots.
+   * A known free-ball opportunity adds its possible points; unresolved review
+   * cannot establish an early finish. Omit actor/continueBreak for a stable turn.
+   * At 17 over only the leader's legal scoring break may continue. The separate
+   * blackLeadThreshold is a score lead (default 8), not points over the table.
+   * On the last Black, playerIndex is the incoming player: the leader keeps
+   * their shot, including after potting Pink; the trailing player's turn ends it.
+   */
+  function earlyFrameOutcome({balls,ballOn,scores,playerIndex=null,actor=null,continueBreak=false,freeBall=false,freeBallReview=false,threshold=17,blackLeadThreshold=8}) {
+    if(!Array.isArray(balls)||!Array.isArray(scores)||scores.length!==2||!scores.every(Number.isFinite)||
+      !ballOn||ballOn===65535||freeBallReview||freeBall==null||scores[0]===scores[1])return null;
+    const winner=scores[0]>scores[1]?0:1,loser=1-winner;
+    const deficit=scores[winner]-scores[loser],remaining=remainingPoints(balls,ballOn,{freeBall}),excess=deficit-remaining;
+    const live=balls.filter(b=>b.n>0&&active(b));
+    if(ballOn===128&&live.length===1&&live[0].n===7&&Number.isFinite(blackLeadThreshold)&&deficit>=blackLeadThreshold)
+      return playerIndex===loser?{winner,loser,deficit,remaining,excess,threshold:blackLeadThreshold,reason:'black-lead'}:null;
+    if(Number.isFinite(threshold)&&excess>=threshold&&!(actor===winner&&continueBreak===true))
+      return {winner,loser,deficit,remaining,excess,threshold,reason:'excess-threshold'};
+    return null;
   }
 
   // Earliest intersection of a cue-centre ray with a ball's expanded disc.
@@ -100,7 +122,14 @@ const PCOLCore = (() => {
     const targets = balls.filter(b => active(b) && on.includes(b.n));
     if (!cue || targets.length === 0) return {snookered:null, indeterminate:true, clearTargets:[], details:[], effectiveSnookeringBalls:[], reason:'Cue position or ball on unavailable.'};
     const rc = radius(cue, options.radius || RADIUS), eps = options.epsilon || 1e-8;
+    const byIndex = new Map(balls.map(b => [b.i, b]));
     const blockers = balls.filter(b => active(b) && b.n > 0 && !on.includes(b.n));
+    const nearest = ids => {
+      if (!ids.length) return [];
+      const distances = ids.map(i => hypot2(cue, byIndex.get(i)));
+      const min = Math.min(...distances);
+      return ids.filter((_, k) => Math.abs(distances[k] - min) <= eps);
+    };
     const details = targets.map(target => {
       const distance = hypot2(cue, target), rr = rc + radius(target);
       if (distance <= rr + eps) return {target:target.i, indeterminate:true, leftBlockedBy:[], rightBlockedBy:[], effective:[]};
@@ -113,10 +142,8 @@ const PCOLCore = (() => {
         return blockers.filter(b => rayBlocker(cue, direction, travel, b, rc, eps)).map(b => b.i);
       };
       const leftBlockedBy = edge(1), rightBlockedBy = edge(-1);
-      const both = unique([...leftBlockedBy, ...rightBlockedBy]);
-      const nearest = Math.min(...both.map(i => hypot2(cue, balls.find(b => b.i === i))));
-      const effective = both.filter(i => Math.abs(hypot2(cue, balls.find(b => b.i === i)) - nearest) <= eps);
-      return {target:target.i, leftBlockedBy, rightBlockedBy, effective, clear:both.length === 0};
+      const effective = unique([...nearest(leftBlockedBy), ...nearest(rightBlockedBy)]);
+      return {target:target.i, leftBlockedBy, rightBlockedBy, effective, clear:leftBlockedBy.length === 0 && rightBlockedBy.length === 0};
     });
     const clearTargets = details.filter(d => d.clear).map(d => d.target);
     const indeterminate = !clearTargets.length && details.some(d => d.indeterminate);
@@ -138,7 +165,8 @@ const PCOLCore = (() => {
     if(!cue) return unknown('Cue position unavailable.');
     const on=ballOnNumbers(ballOn), rc=radius(cue,options.radius || RADIUS),eps=options.epsilon || 1e-9;
     const objects=balls.filter(b=>b.n>0 && active(b));
-    if(!objects.some(b=>on.includes(b.n))) return unknown('Ball on unavailable.');
+    const canHit=b=>options.targetIndex==null?on.includes(b.n):b.i===options.targetIndex;
+    if(!objects.some(canHit)) return unknown('Ball on unavailable.');
     const circles=objects.map(b=>({b,x:b.x-cue.x,z:b.z-cue.z,r:rc+radius(b)}));
     const tau=2*Math.PI,normal=a=>(a%tau+tau)%tau;
     const angles=[];
@@ -173,7 +201,7 @@ const PCOLCore = (() => {
       if(!entries.length)continue;
       const nearest=Math.min(...entries.map(e=>e.t));
       const first=entries.filter(e=>Math.abs(e.t-nearest)<=eps);
-      if(first.every(e=>on.includes(e.n)) && nearest>eps) {
+      if(first.every(canHit) && nearest>eps) {
         const point={x:cue.x+direction.x*nearest,y:cue.y,z:cue.z+direction.z*nearest};
         if(options.isPathClear && !options.isPathClear(cue,point))continue;
         return {hasDirectHit:true,indeterminate:false,target:first[0].i,direction,contactPoint:point,reason:'Direct first contact with a ball on is available.'};
@@ -181,6 +209,50 @@ const PCOLCore = (() => {
     }
     if(touching) return unknown('Cue is touching or overlapping an object; touching-ball ruling required.');
     return {hasDirectHit:false,indeterminate:false,target:null,direction:null,reason:'Every straight ray to a ball on first meets a ball not on.'};
+  }
+
+  // Rule 14(d) asks for a straight *central* contact. When Reds are on,
+  // other Reds do not conceal a Red's diameter for the purpose of this test.
+  function centralContact(balls,mask,targetIndex,touched,isPathClear) {
+    const cue=balls.find(b=>b.n===0&&active(b));
+    if(!cue)return false;
+    const targets=balls.filter(b=>active(b)&&b.n>0&&(targetIndex!=null?b.i===targetIndex:!!(mask&(1<<b.n))));
+    return targets.some(t=>{
+      if(touched.includes(t.i))return true;
+      const d=hypot2(t,cue),travel=d-radius(cue)-radius(t);
+      if(travel<=TOUCH_EPS)return false;
+      const dx=(t.x-cue.x)/d,dz=(t.z-cue.z)/d;
+      if(isPathClear&&!isPathClear(cue,{x:cue.x+dx*travel,y:cue.y,z:cue.z+dz*travel}))return false;
+      return !balls.some(b=>{
+        if(!active(b)||b.n===0||b.i===t.i||(targetIndex==null&&mask===RED&&b.n===1))return false;
+        const x=b.x-cue.x,z=b.z-cue.z,along=x*dx+z*dz;
+        if(along<=0)return false; // a touching ball behind the ray is played away from
+        const nearest=Math.min(along,travel);
+        return Math.hypot(x-nearest*dx,z-nearest*dz)<=radius(cue)+radius(b)+1e-9;
+      });
+    });
+  }
+
+  function assessMiss({before,result,needsSnookers=false,repeat=false,isPathClear}) {
+    const ordinary={miss:false,reviewMiss:false,fullBall:false};
+    if(!(result.foulCode&(FOUL.MISS|FOUL.FIRST_HIT))||result.touching?.deemedHit)return ordinary;
+    const {balls,context,freeBallNominee}=before,mask=context.ballOn;
+    const on=mask===COLOUR_ALL?before.nominatedColour??result.ballOnUsed:ballOnNumbers(mask)[0];
+    const touched=before.touching||touchingStatus({balls,ballOn:mask,nominatedColour:on,freeBallNominee});
+    const actual=b=>freeBallNominee!=null?b.i===freeBallNominee:b.n===on;
+    if(touched.deemedHit||balls.some(b=>actual(b)&&result.firstHits?.includes(b.i)))return ordinary;
+    // The previous 14(d) call and replacement already established this layout.
+    if(repeat)return {miss:true,reviewMiss:false,fullBall:true};
+    // In ordinary play assume the striker attempted the escape in good faith.
+    if(needsSnookers)return ordinary;
+    const nominee=freeBallNominee!=null?balls.find(b=>b.i===freeBallNominee):null;
+    const eligible=nominee?1<<nominee.n:mask;
+    const fullBall=centralContact(balls,eligible,nominee?.i,touched.indices,isPathClear);
+    const direct=fullBall||hasDirectHit(balls,eligible,undefined,{targetIndex:nominee?.i,isPathClear}).hasDirectHit===true;
+    if(direct)return {miss:true,reviewMiss:false,fullBall};
+    // Failure from the chosen in-hand position cannot prove every point of the D blocked;
+    // bank-shot feasibility, best effort and strength in an impossible escape are referee decisions.
+    return {miss:false,reviewMiss:true,fullBall:false,reviewReason:context.inHand?'in-hand':'effort'};
   }
 
   // Nominate BEFORE the stroke from the current horizontal aim, never from its
@@ -210,22 +282,66 @@ const PCOLCore = (() => {
   }
 
   function lerp(a, b, u) { return {x:a.x+(b.x-a.x)*u, y:a.y+(b.y-a.y)*u, z:a.z+(b.z-a.z)*u}; }
-  function sampleBall(sample, b) { return sample.balls ? sample.balls.find(v => v.i === b.i) || {...b,active:false} : b; }
-  function ballAt(trace, b, t) {
+  function sampleBall(sample, b, indexed) {
+    if (!sample.balls) return b;
+    // Only rows whose IDs exactly match every array index may bypass find.
+    // Other rows retain its first-match behavior, including duplicate IDs.
+    const found = indexed && Number.isInteger(b.i) && b.i>=0 && b.i<sample.balls.length ? sample.balls[b.i] : sample.balls.find(v => v.i === b.i);
+    return found || {...b,active:false};
+  }
+  function traceReader(trace) {
+    if(typeof trace.readCue==='function' && typeof trace.readBall==='function')
+      return {length:trace.length,cue:(k,out)=>trace.readCue(k,out),ball:(k,b,out)=>trace.readBall(k,b,out),hasBalls:()=>true,
+        airborneSpans:typeof trace.airborneSpans==='function'?floor=>trace.airborneSpans(floor):null};
+    // Validate only legacy rows actually used by the airborne ranges.
+    // Non-indexed/duplicate IDs retain first-match and missing-ball behavior.
+    const indexedRows=new Uint8Array(trace.length);
+    function ball(k,b) {
+      if(!indexedRows[k]) {
+        const row=trace[k].balls;
+        let indexed=!!row;
+        if(row)for(let i=0;i<row.length;i++)if(!row[i]||row[i].i!==i){indexed=false;break;}
+        indexedRows[k]=indexed?2:1;
+      }
+      return sampleBall(trace[k],b,indexedRows[k]===2);
+    }
+    return {length:trace.length,cue:k=>trace[k],ball,hasBalls:k=>!!trace[k].balls};
+  }
+  function airborneSpans(reader,floor) {
+    if(reader.airborneSpans)return reader.airborneSpans(floor);
+    const spans=[],point={};
+    let previousY=reader.cue(0,point).y,start=-1;
+    for(let k=1;k<reader.length;k++) {
+      const y=reader.cue(k,point).y;
+      if(!(previousY<=floor&&y<=floor)){if(start<0)start=k-1;}
+      else if(start>=0){spans.push(start,k-1);start=-1;}
+      previousY=y;
+    }
+    if(start>=0)spans.push(start,reader.length-1);
+    return spans;
+  }
+  function ballAt(reader, b, t) {
+    const a={},next={},objectA={},objectB={};
     let j = 0;
-    while (j + 1 < trace.length && trace[j + 1].t < t) j++;
-    if (j + 1 === trace.length) return sampleBall(trace[j], b);
-    const a = trace[j], next = trace[j+1];
-    const u = Math.max(0, Math.min(1, (t-a.t) / (next.t-a.t || 1)));
-    return lerp(sampleBall(a,b),sampleBall(next,b),u);
+    while (j + 1 < reader.length && reader.cue(j+1,next).t < t) j++;
+    if (j + 1 === reader.length) return reader.ball(j,b,objectA);
+    const current=reader.cue(j,a),following=reader.cue(j+1,next);
+    const u = Math.max(0, Math.min(1, (t-current.t) / (following.t-current.t || 1)));
+    return lerp(reader.ball(j,b,objectA),reader.ball(j+1,b,objectB),u);
   }
 
   // Relative swept-disc overlap, retaining only points with the cue above
   // the object's surface. Merely lifting the cue/using masse is not a foul.
-  function sweptOver(a, b, objectA, objectB, rr, eps) {
-    const p = {x:a.x-objectA.x,y:a.y-objectA.y,z:a.z-objectA.z};
-    const v = {x:b.x-objectB.x-p.x,y:b.y-objectB.y-p.y,z:b.z-objectB.z-p.z};
-    const A = v.x*v.x+v.z*v.z, B = 2*(p.x*v.x+p.z*v.z), C = p.x*p.x+p.z*p.z-(rr-eps)*(rr-eps);
+  function sweptOver(a, b, objectA, objectB, rr, eps, floor=-Infinity) {
+    const py=a.y-objectA.y,vy=b.y-objectB.y-py,endY=py+vy;
+    // Use the same relative-height interpolation as below, including its
+    // rounded endpoint. A finite linear segment cannot rise above both ends.
+    // Non-finite inputs retain the original conservative geometry path.
+    if(Number.isFinite(py)&&Number.isFinite(vy)&&Number.isFinite(endY)&&py<=eps&&endY<=eps)return null;
+    const px=a.x-objectA.x,pz=a.z-objectA.z;
+    const vx=b.x-objectB.x-px,vz=b.z-objectB.z-pz;
+    const limit2=(rr-eps)*(rr-eps);
+    const A = vx*vx+vz*vz, B = 2*(px*vx+pz*vz), C = px*px+pz*pz-limit2;
     let lo = 0, hi = 1;
     if (A < eps*eps) { if (C >= 0) return null; }
     else {
@@ -235,15 +351,19 @@ const PCOLCore = (() => {
       hi = Math.min(1,(-B+Math.sqrt(D))/(2*A));
       if (lo > hi) return null;
     }
+    if(a.y<=floor&&b.y<=floor)return null;
+    if(a.y<=floor)lo=Math.max(lo,(floor-a.y)/(b.y-a.y));
+    if(b.y<=floor)hi=Math.min(hi,(floor-a.y)/(b.y-a.y));
+    if(lo>=hi)return null;
     // Total distance squared is convex. Endpoints and horizontal closest
     // approach catch above-surface passage without treating overlap caused
     // by the collision solver's penetration tolerance as an illegal jump.
     const near = A > 0 ? Math.max(lo,Math.min(hi,-B/(2*A))) : (lo+hi)/2;
-    const us = [near,(lo+hi)/2,lo+(hi-lo)*1e-4,hi-(hi-lo)*1e-4];
-    for (const u of us) {
-      const q = {x:p.x+u*v.x,y:p.y+u*v.y,z:p.z+u*v.z};
-      const horizontal2 = q.x*q.x+q.z*q.z;
-      if (q.y > eps && horizontal2 < (rr-eps)*(rr-eps) && horizontal2+q.y*q.y >= (rr-eps)*(rr-eps)) return {u,position:lerp(a,b,u)};
+    for (let i=0;i<4;i++) {
+      const u=i===0?near:i===1?(lo+hi)/2:i===2?lo+(hi-lo)*1e-4:hi-(hi-lo)*1e-4;
+      const qx=px+u*vx, qy=py+u*vy, qz=pz+u*vz;
+      const horizontal2 = qx*qx+qz*qz;
+      if (qy > eps && horizontal2 < limit2 && horizontal2+qy*qy >= limit2) return {u,position:lerp(a,b,u)};
     }
     return null;
   }
@@ -256,9 +376,15 @@ const PCOLCore = (() => {
    */
   function evaluateJump(trace, ballsAtStart, contactEvents = [], fallbackRadius = RADIUS) {
     if (!trace || trace.length < 2) return {foul:false, offendingBalls:[], reason:'Insufficient trajectory.', indeterminate:true, details:[]};
-    const cue = ballsAtStart.find(b => b.n === 0) || {r:fallbackRadius,...trace[0]};
+    const reader=traceReader(trace);
+    const cue = ballsAtStart.find(b => b.n === 0) || {r:fallbackRadius,...reader.cue(0,{})};
     const rc = radius(cue,fallbackRadius), eps = Math.max(1e-6,rc*0.002);
     const groundY = cue.y;
+    // A cue on the cloth can sit above a potted ball descending below it.
+    // The original endpoint comparison excludes exactly those grounded
+    // segments before examining any target, once for the entire stroke.
+    const spans=airborneSpans(reader,groundY+eps);
+    if(!spans.length)return {foul:false,offendingBalls:[],reason:'No illegal jump found.',indeterminate:false,details:[]};
     const events = contactEvents.slice().sort((a,b) => a.t-b.t);
     const objects = ballsAtStart.filter(b => b.n > 0 && active(b));
     const touching = new Set(objects.filter(b => Math.hypot(cue.x-b.x,cue.y-b.y,cue.z-b.z) <= rc+radius(b,fallbackRadius)+eps).map(b => b.i));
@@ -266,15 +392,21 @@ const PCOLCore = (() => {
     const first = contacts[0];
     const offendingBalls = [], details = [];
     let indeterminate = false;
+    const cueA={},cueB={},objectA={},objectB={},takeoff={},landing={};
     for (const object of objects) {
       const passages=[];
+      for(let span=0;span<spans.length;span+=2) {
       let wasOver=false;
-      for (let k=0;k<trace.length-1;k++) {
-        const a=trace[k],b=trace[k+1],oa=sampleBall(a,object),ob=sampleBall(b,object);
+      const begin=spans[span],end=spans[span+1];
+      let previous=reader.ball(begin,object,begin%2?objectB:objectA);
+      for (let k=begin;k<end;k++) {
+        const a=reader.cue(k,cueA),b=reader.cue(k+1,cueB),oa=previous,ob=reader.ball(k+1,object,k%2?objectA:objectB);
+        previous=ob;
         if (oa.active === false || ob.active === false) {wasOver=false;continue;}
-        const over=sweptOver(a,b,oa,ob,rc+radius(object,fallbackRadius),eps);
+        const over=sweptOver(a,b,oa,ob,rc+radius(object,fallbackRadius),eps,groundY+eps);
         if (over && !wasOver) passages.push({k,t:a.t+(b.t-a.t)*over.u,position:over.position});
         wasOver=!!over;
+      }
       }
       for(const passage of passages) {
       const detail = {ballIndex:object.i,t:passage.t};
@@ -289,18 +421,19 @@ const PCOLCore = (() => {
       }
       // Find the takeoff and landing belonging to this airborne passage.
       let start=passage.k;
-      while(start>0 && trace[start].y>groundY+eps) start--;
+      while(start>0 && reader.cue(start,takeoff).y>groundY+eps) start--;
       let land=passage.k+1;
-      while(land<trace.length && trace[land].y>groundY+eps) land++;
-      const hitDuringFlight = contacts.find(e => e.ballIndex===object.i && e.t>=trace[start].t && (land===trace.length || e.t<=trace[land].t));
+      while(land<trace.length && reader.cue(land,landing).y>groundY+eps) land++;
+      const startPoint=reader.cue(start,takeoff),landPoint=land<trace.length?reader.cue(land,landing):null;
+      const hitDuringFlight = contacts.find(e => e.ballIndex===object.i && e.t>=startPoint.t && (!landPoint || e.t<=landPoint.t));
       if (hitDuringFlight && !touching.has(object.i)) {
         if (land===trace.length) {indeterminate=true;details.push({...detail,indeterminate:true,reason:'Contacted ball; landing not yet recorded.'});continue;}
-        if(!trace[land].balls) {indeterminate=true;details.push({...detail,indeterminate:true,reason:'Contacted ball current position at landing is unavailable.'});continue;}
-        const objectAtLanding=ballAt(trace,object,trace[land].t);
-        const approach=ballAt(trace,object,passage.t);
-        const vx=approach.x-trace[start].x,vz=approach.z-trace[start].z;
+        if(!reader.hasBalls(land)) {indeterminate=true;details.push({...detail,indeterminate:true,reason:'Contacted ball current position at landing is unavailable.'});continue;}
+        const objectAtLanding=ballAt(reader,object,landPoint.t);
+        const approach=ballAt(reader,object,passage.t);
+        const vx=approach.x-startPoint.x,vz=approach.z-startPoint.z;
         const length=Math.hypot(vx,vz);
-        const far=length ? ((trace[land].x-objectAtLanding.x)*vx+(trace[land].z-objectAtLanding.z)*vz)/length : 0;
+        const far=length ? ((landPoint.x-objectAtLanding.x)*vx+(landPoint.z-objectAtLanding.z)*vz)/length : 0;
         if (far <= eps) {details.push({...detail,exception:'20(b): hit airborne, landed on near side of the ball current position.'});continue;}
         if (far < rc+radius(object,fallbackRadius)+eps) {indeterminate=true;details.push({...detail,indeterminate:true,reason:'Landing close to dividing plane; manual decision required.'});continue;}
       }
@@ -311,6 +444,14 @@ const PCOLCore = (() => {
     return {foul:offendingBalls.length>0,offendingBalls:unique(offendingBalls),reason:offendingBalls.length?'Illegal jump over an object ball.':indeterminate?'Some airborne contact needs review.':'No illegal jump found.',indeterminate,details};
   }
 
+  // Section 3.4: assess the scores after the final Black's pot or foul.
+  function blackFrameOutcome({ballOn,balls,score,scores,respottedBlack=false}) {
+    if(ballOn!==128 || score===0 || scores.length!==2)return null;
+    const remaining=balls.filter(b=>b.n>0 && active(b));
+    if(remaining.length!==1 || remaining[0].n!==7)return null;
+    return !respottedBlack && scores[0]===scores[1]?'respot':'end';
+  }
+
   /** Indices identify firstHits (simultaneous), potted, outOfBounds and nominee.
    * nominatedColour is a number 2..7. balls contains final positions and all
    * objects including inactive entries. Removed indices are also excluded when
@@ -318,7 +459,7 @@ const PCOLCore = (() => {
    * This pure function does not decide discretionary Foul and a Miss, restore
    * positions, choose colour spot geometry, or decide a tied-frame re-spot.
    */
-  function adjudicate({ballOn,nominatedColour=null,freeBallNominee=null,balls,firstHits=[],potted=[],outOfBounds=[],jumpFoul=false,touchingAtStart=[],pushedTouching=[]}) {
+  function adjudicate({ballOn,nominatedColour=null,freeBallNominee=null,balls,firstHits=[],potted=[],outOfBounds=[],jumpFoul=false,touchingAtStart=[],pushedTouching=[],cueStrikes=1}) {
     const byIndex=new Map(balls.map(b=>[b.i,b]));
     const hits=unique(firstHits).map(i=>byIndex.get(i)).filter(b=>b && b.n>0);
     const pots=unique(potted).map(i=>byIndex.get(i)).filter(Boolean);
@@ -346,6 +487,7 @@ const PCOLCore = (() => {
       const b=touching.find(b=>b.i===i);
       if(b) penalise(FOUL.PUSH,Math.max(baseValue,value(b)),'Striking the cue caused an initially touching ball to move before playing away.');
     }
+    if(cueStrikes>1)penalise(FOUL.DOUBLE_HIT,baseValue,'The cue tip struck the cue ball more than once in this stroke.');
     for(const b of pots) {
       if(b.n===0) penalise(FOUL.CUE_POTTED,baseValue,'Cue ball pocketed.');
       else if(b.n!==on && !(validNominee && b.i===nominee.i)) penalise(FOUL.POTTING,Math.max(baseValue,value(b)),'Ball not on pocketed.');
@@ -377,8 +519,8 @@ const PCOLCore = (() => {
     const respots=unique([...pots,...outs].filter(b=>b.n>=2 && (foulCode || ballOn===RED || colourChoice || validNominee && b.i===nominee.i)).map(b=>b.i)).sort((a,b)=>byIndex.get(b).n-byIndex.get(a).n);
     const cueBall=balls.find(b=>b.n===0);
     const requiresInHand=!!cueBall && (removed.has(cueBall.i) || !active(cueBall));
-    return {score,foulCode,nextBallOn,respots,requiresInHand,ballOnUsed:on,penalty:foulCode?penalty:0,freeBallNominee:validNominee?nominee.i:null,reasons,freeBallSafety,canonicalPotted,continueBreak:score>0,touching:{indices:touching.map(b=>b.i),deemedHit,pushedIndices:unique(pushedTouching)}};
+    return {score,foulCode,nextBallOn,respots,requiresInHand,ballOnUsed:on,penalty:foulCode?penalty:0,freeBallNominee:validNominee?nominee.i:null,reasons,freeBallSafety,canonicalPotted,continueBreak:score>0,cueStrikes,touching:{indices:touching.map(b=>b.i),deemedHit,pushedIndices:unique(pushedTouching)}};
   }
-  return Object.freeze({RADIUS,RED,COLOUR_ALL,FOUL,TOUCH_EPS,ballOnNumbers,pinkRespotX,touchingStatus,remainingPoints,concessionStatus,isSnookered,hasDirectHit,inferColour,evaluateJump,adjudicate});
+  return Object.freeze({RADIUS,RED,COLOUR_ALL,FOUL,CONTACT_EPS,TOUCH_EPS,ballOnNumbers,pinkRespotX,touchingStatus,remainingPoints,concessionStatus,earlyFrameOutcome,isSnookered,hasDirectHit,assessMiss,inferColour,evaluateJump,blackFrameOutcome,adjudicate});
 })();
 module.exports = PCOLCore;

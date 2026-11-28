@@ -1,12 +1,16 @@
 {
   "name": "pcol-snooker-enhancements",
-  "version": "0.2.6",
+  "version": "0.28.0",
   "private": true,
   "description": "PCOL snooker userscript with local hot-seat play and rule improvements",
   "repository": "https://github.com/1034701377-web/pcol-snooker-enhancements",
   "scripts": {
+    "codex:arena": "node scripts/build.js --dev && node scripts/codex-arena-server.js",
     "build": "node scripts/build.js",
-    "test": "node --test test/rules-core.test.js test/game-integration.test.js test/celebration.test.js",
-    "check": "node scripts/build.js && node --check outputs/pcol-rules-patch.user.js && npm test"
+    "build:release": "node scripts/build.js --release",
+    "test": "node --test test/*.test.js",
+    "check": "node scripts/build.js && node --check outputs/pcol-rules-patch.user.js && npm test",
+    "record": "node scripts/recording-server.js",
+    "ui:gallery": "node scripts/ui-gallery/server.js"
   }
 }

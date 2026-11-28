@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PCOL UI gallery</title>
+<style>
+  html,body{margin:0;background:#111;color:#bbb;font:12px/1.4 ui-monospace,Consolas,monospace}
+  header{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;padding:6px 10px;background:#000c;backdrop-filter:blur(6px);border-bottom:1px solid #333}
+  header b{color:#fff}
+  header nav{display:flex;gap:4px;align-items:center}
+  header a{color:#9ab;text-decoration:none;padding:1px 6px;border:1px solid #333;border-radius:3px}
+  header a[aria-current=true]{color:#000;background:#9ab;border-color:#9ab}
+  #grid{display:grid;gap:10px;padding:10px;align-items:start}
+  .cell{min-width:0}
+  .id{display:block;padding:2px 6px;background:#000;color:#cdd;font:11px/1.5 ui-monospace,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .id a{color:inherit;text-decoration:none}
+  .id a:hover{text-decoration:underline}
+  .frames{display:flex;gap:6px}
+  .col{flex:1 1 0;min-width:0}
+  .tag{display:block;padding:0 6px;font:10px/1.6 ui-monospace,Consolas,monospace;color:#789;background:#080808}
+  .tag.after{color:#9c8}
+  .fw{position:relative;overflow:hidden;background:#000;outline:1px solid #2a2a2a}
+  .fw iframe{position:absolute;left:0;top:0;border:0;transform-origin:0 0;background:#000}
+  .empty{padding:20px;color:#a66}
+</style>
+</head>
+<body>
+<header>
+  <b>PCOL UI gallery <span id="version"></span></b>
+  <nav id="nav-src">src:</nav>
+  <nav id="nav-vp">vp:</nav>
+  <span id="count"></span>
+  <span>?only=dialog,foul &amp; cols=N</span>
+</header>
+<div id="grid"></div>
+<script>
+(async function () {
+  var params = new URLSearchParams(location.search);
+  var src = ['current', 'baseline', 'both'].indexOf(params.get('src')) >= 0 ? params.get('src') : 'current';
+  var config = await (await fetch('/gallery.json')).json();
+  var selectedVersion = src === 'baseline' ? config.baseline.version : config.current.version;
+  document.getElementById('version').textContent = selectedVersion ? '· ' + selectedVersion : '';
+  await new Promise(function(resolve,reject){
+    var script=document.createElement('script');
+    script.src=src==='baseline'?'/baseline/states.js':'/states.js';
+    script.onload=resolve;script.onerror=reject;document.head.appendChild(script);
+  });
+  var VIEWPORTS = { desktop: [1280, 720], phone: [844, 390], portrait: [390, 844] };
+  var vp = VIEWPORTS[params.get('vp')] ? params.get('vp') : 'desktop';
+  var size = VIEWPORTS[vp];
+  var only = (params.get('only') || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+  var defaultCols = { desktop: [3, 2], phone: [3, 2], portrait: [5, 3] }[vp][src === 'both' ? 1 : 0];
+  var cols = Math.max(1, parseInt(params.get('cols'), 10) || defaultCols);
+
+  function link(key, value, current) {
+    var next = new URLSearchParams(location.search);
+    next.set(key, value);
+    var a = document.createElement('a');
+    a.href = '?' + next.toString();
+    a.textContent = value;
+    if (value === current) a.setAttribute('aria-current', 'true');
+    return a;
+  }
+  ['current', 'baseline', 'both'].forEach(function (v) { document.getElementById('nav-src').append(link('src', v, src)); });
+  Object.keys(VIEWPORTS).forEach(function (v) { document.getElementById('nav-vp').append(link('vp', v, vp)); });
+
+  var states = window.PCOLGalleryStates.list.filter(function (s) {
+    return !only.length || only.some(function (prefix) { return s.id.indexOf(prefix) === 0; });
+  });
+  document.getElementById('count').textContent = states.length + ' states · ' + size[0] + '×' + size[1] + ' · ' + src;
+
+  var grid = document.getElementById('grid');
+  grid.style.gridTemplateColumns = 'repeat(' + cols + ',minmax(0,1fr))';
+  if (!states.length) { grid.innerHTML = '<div class="empty">No state matches only=' + only.join(',') + '</div>'; return; }
+
+  var wraps = [];
+  function frameUrl(id, which) {
+    return '/frame.html?state=' + encodeURIComponent(id) + '&src=' + which;
+  }
+  function column(id, which, label, cls) {
+    var col = document.createElement('div');
+    col.className = 'col';
+    if (label) {
+      var tag = document.createElement('span');
+      tag.className = 'tag ' + (cls || '');
+      tag.textContent = label;
+      col.append(tag);
+    }
+    var fw = document.createElement('div');
+    fw.className = 'fw';
+    fw.style.aspectRatio = size[0] + ' / ' + size[1];
+    var frame = document.createElement('iframe');
+    frame.loading = 'lazy';
+    frame.title = id + ' (' + which + ')';
+    frame.width = size[0];
+    frame.height = size[1];
+    frame.style.width = size[0] + 'px';
+    frame.style.height = size[1] + 'px';
+    frame.src = frameUrl(id, which);
+    fw.append(frame);
+    col.append(fw);
+    wraps.push([fw, frame]);
+    return col;
+  }
+
+  states.forEach(function (state) {
+    var cell = document.createElement('div');
+    cell.className = 'cell';
+    var id = document.createElement('span');
+    id.className = 'id';
+    var open = document.createElement('a');
+    open.href = frameUrl(state.id, src === 'baseline' ? 'baseline' : 'current');
+    open.target = '_blank';
+    open.textContent = state.id;
+    id.append(open);
+    cell.append(id);
+    var frames = document.createElement('div');
+    frames.className = 'frames';
+    if (src === 'both') {
+      frames.append(column(state.id, 'baseline', 'BEFORE', 'before'), column(state.id, 'current', 'AFTER', 'after'));
+    } else {
+      frames.append(column(state.id, src, ''));
+    }
+    cell.append(frames);
+    grid.append(cell);
+  });
+
+  function fit() {
+    wraps.forEach(function (pair) {
+      var scale = pair[0].clientWidth / size[0];
+      pair[1].style.transform = 'scale(' + scale + ')';
+    });
+  }
+  new ResizeObserver(fit).observe(grid);
+  fit();
+})();
+</script>
+</body>
+</html>

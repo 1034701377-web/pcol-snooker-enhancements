@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>gallery frame</title>
+<link rel="stylesheet" href="/pcol/_assets/index.css">
+<style>
+  html,body{height:100%;margin:0;overflow:hidden;min-width:0;min-height:0}
+  html,body{background-color:transparent}
+  html{background-color:#000}
+  html[data-bg=home]{--bg-image:url(/backdrop/home.png)}
+  html[data-bg=match]{--bg-image:url(/backdrop/match.png)}
+  html[data-bg=practice]{--bg-image:url(/backdrop/practice.png)}
+  /* #000 url(/backdrop/<bg>.png) center/cover no-repeat, with a dark gradient showing through
+     when the screenshot is missing (a 404 image layer simply paints nothing). */
+  html[data-bg]{background:var(--bg-image) center/cover no-repeat,
+    linear-gradient(160deg,#12362b 0%,#07130f 60%,#020504 100%) center/cover no-repeat,#000}
+  #gallery-error{position:fixed;left:0;right:0;top:0;z-index:2147483647;margin:0;padding:8px 12px;background:#b00020;color:#fff;
+    font:12px/1.4 ui-monospace,Consolas,monospace;white-space:pre-wrap;display:none}
+</style>
+<script>var module={exports:{}};</script>
+</head>
+<body>
+<pre id="gallery-error"></pre>
+<script>
+(async function () {
+  var params = new URLSearchParams(location.search);
+  var id = params.get('state') || '';
+  var src = params.get('src') === 'baseline' ? 'baseline' : 'current';
+  var errors = [];
+  window.__gallery = { state: id, src: src, ready: false, errors: errors };
+
+  function fail(message) {
+    errors.push(String(message));
+    var box = document.getElementById('gallery-error');
+    box.textContent = 'GALLERY ERROR [' + id + ' / ' + src + ']\n' + errors.join('\n');
+    box.style.display = 'block';
+    document.title = 'ERR ' + id + ' ' + src + ': ' + errors[0];
+  }
+  window.addEventListener('error', function (e) { fail(e.message + (e.filename ? ' @' + e.filename.split('/').pop() + ':' + e.lineno : '')); });
+  window.addEventListener('unhandledrejection', function (e) { fail(e.reason && e.reason.stack || e.reason); });
+
+  var config = (await (await fetch('/gallery.json')).json())[src];
+  // Each preview can drag and toggle freely without writing to another preview or game.
+  var preferences = new Map();
+  Object.defineProperty(window, 'localStorage', {value: {
+    getItem: key => preferences.get(key) ?? null,
+    setItem: (key,value) => preferences.set(key,String(value)),
+    removeItem: key => preferences.delete(key)
+  }});
+  var base = src === 'baseline' ? '/baseline/' : '/src/';
+  function load(url) {
+    return new Promise(function (resolve, reject) {
+      var script = document.createElement('script');
+      script.onload = resolve; script.onerror = function () { reject(new Error('Failed to load ' + url)); };
+      script.src = url; document.head.appendChild(script);
+    });
+  }
+  await load(src === 'baseline' ? '/baseline/states.js' : '/states.js');
+  var def = window.PCOLGalleryStates.byId[id];
+  if (!def) {
+    if (src !== 'baseline') { fail('Unknown state "' + id + '"'); return; }
+    document.getElementById('gallery-error').setAttribute('style','display:block;background:#191919;color:#aaa');
+    document.getElementById('gallery-error').textContent='此状态在该基线中尚未收录';
+    document.title='— ' + id; window.__gallery.ready=true; return;
+  }
+  document.documentElement.dataset.bg = def.bg;
+  document.documentElement.dataset.state = id;
+  document.documentElement.dataset.src = src;
+  document.title = 'loading ' + id;
+
+  var backdropUrl = def.bg === 'home' ? config.home : '/backdrop/' + def.bg + '.png';
+  document.documentElement.style.setProperty('--bg-image', 'url("' + backdropUrl + '")');
+  for (const name of config.modules) await load(base + name + '.js');
+  run();
+
+  function run() {
+    try {
+      window.PCOLGalleryStates.run(id);
+    } catch (error) {
+      fail(error && error.stack || error);
+      return;
+    }
+    // Ready = backdrop decoded (or missing -> gradient fallback), fonts loaded, cue/dialog transitions done.
+    var backdrop = new Promise(function (resolve) {
+      var img = new Image();
+      img.onload = img.onerror = function () { resolve(); };
+      img.src = backdropUrl;
+    });
+    var fonts = document.fonts && document.fonts.ready ? document.fonts.ready.catch(function () {}) : Promise.resolve();
+    var settle = new Promise(function (resolve) { setTimeout(resolve, 450); });
+    Promise.all([backdrop, fonts, settle]).then(function () {
+      requestAnimationFrame(function () { requestAnimationFrame(function () {
+        window.__gallery.ready = true;
+        if (!errors.length) document.title = 'OK ' + id + ' ' + src;
+      }); });
+    });
+  }
+})();
+</script>
+</body>
+</html>

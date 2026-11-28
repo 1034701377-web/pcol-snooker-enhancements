@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>PCOL · Codex 对局室</title>
+  <link rel="stylesheet" href="/spectator.css">
+  <script src="/spectator.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="/" aria-label="PCOL 对局室首页"><span class="brand-mark">P</span><span>PCOL<span class="brand-sub">CODEX MATCH ROOM</span></span></a>
+    <div class="masthead-title">三局两胜 · 轮换开球 · Luna 对本地 AI</div>
+    <div class="connection"><span id="connection-dot" class="status-dot"></span><span id="connection-text">正在连接本地服务</span></div>
+  </header>
+
+  <main class="workspace">
+    <section class="watch-column" aria-label="比赛实况">
+      <section class="scoreboard" aria-label="当前比分">
+        <div class="player model-player" id="model-player"><div class="player-label"><span class="player-dot"></span><span id="model-name">GPT-6 Luna</span><span class="turn-marker" id="model-turn" hidden>击球中</span></div><div class="player-detail"><span id="model-effort">Medium</span><span class="detail-separator">/</span><span id="model-fast">Fast 待确认</span><span class="mode-tag" id="model-mode">均衡</span></div><div class="score-line"><div class="player-score" id="model-score">0</div><span class="break-score">单杆 <strong id="model-break">0</strong></span></div></div>
+        <div class="score-center"><span class="match-id" id="match-label">比赛 A</span><div class="series-score"><span id="model-wins">0</span><span class="score-divider">:</span><span id="local-wins">0</span></div><span class="frame-label" id="frame-label">第 1 局 / 最多 3 局</span></div>
+        <div class="player local-player" id="local-player"><div class="player-label"><span class="turn-marker" id="local-turn" hidden>击球中</span><span id="local-name">本地 AI</span><span class="player-dot"></span></div><div class="player-detail"><span>固定基准</span><span class="detail-separator">/</span><span class="mode-tag">均衡</span></div><div class="score-line"><div class="player-score" id="local-score">0</div><span class="break-score">单杆 <strong id="local-break">0</strong></span></div></div>
+      </section>
+
+      <section class="table-card">
+        <div class="table-toolbar"><div class="live-state"><span class="live-dot" id="live-dot"></span><span id="phase-label">等待比赛开始</span></div><div class="view-switch" role="group" aria-label="球桌视角"><button id="native-view" type="button" aria-pressed="false" disabled>原生俯视</button><button id="referee-view" type="button" aria-pressed="false" disabled>裁判视角</button><button id="top-view" type="button" class="active" aria-pressed="true">编号俯视</button></div><button class="icon-button fullscreen-toggle" id="fullscreen" type="button" title="全屏球桌" aria-label="全屏球桌">⛶ 全屏</button></div>
+        <div class="table-surface" id="table-surface">
+          <iframe id="game-frame" src="/pcol/?codexArena=1" title="PCOL 原生球桌实时观战" allow="fullscreen" tabindex="-1" style="visibility:visible;pointer-events:none" aria-hidden="true"></iframe>
+          <canvas id="table-canvas" aria-label="根据原始物理轨迹绘制的俯视球桌"></canvas>
+          <div id="canvas-empty" class="canvas-empty"><span class="empty-symbol">◉</span><strong>球桌准备中</strong><span>收到完整球局后显示精确球位</span></div>
+          <div class="table-corner-label" id="table-corner-label">原始物理轨迹 · 1×</div>
+          <div id="referee-overlay" class="referee-overlay" tabindex="0" aria-label="裁判观赛控制：A 或左箭头向左绕台，D 或右箭头向右绕台，拖动鼠标观察，按住 X 蹲下，R 复位注视点" hidden><div class="referee-help"><span>A / D · ← / → 绕台</span><span>拖动看球</span><span id="referee-height-hint">按住 X 蹲下</span><span>R 复位注视点</span></div></div>
+          <button id="fullscreen-exit" class="fullscreen-exit" type="button" hidden>退出全屏 <kbd>Esc</kbd></button>
+        </div>
+        <div class="table-footer"><span>当前目标 <strong id="ball-on">—</strong></span><span>台面剩余 <strong id="remaining-points">—</strong> 分</span><span>第 <strong id="shot-count">0</strong> 杆</span><label class="number-toggle"><input type="checkbox" id="show-numbers" checked>显示球编号</label></div>
+      </section>
+
+      <section class="decision-card" aria-live="polite"><div class="decision-icon">↗</div><div class="decision-main"><div class="decision-meta"><span id="decision-actor">本杆选择</span><span id="decision-id"></span><span class="source-tag" id="decision-source" hidden></span></div><p id="decision-reason">比赛开始后，这里显示选杆理由。</p></div><span class="decision-time" id="decision-time">—</span></section>
+
+      <div class="match-schedule" aria-label="本轮比赛安排">
+        <div class="schedule-card current" id="schedule-a"><span class="schedule-letter">A</span><div><strong>Medium · Fast</strong><span>GPT-6 Luna vs 本地 AI</span></div><span class="schedule-result" id="schedule-a-result">待开始</span></div>
+      </div>
+    </section>
+
+    <aside class="console-column" aria-label="观赛控制台">
+      <section class="console-card control-card"><div class="card-heading"><h2>对局控制台</h2><span class="subtle-label" id="checkpoint-label">自动保存进度</span></div><p class="control-description" id="control-description">一场三局两胜，双方自主选杆。你只需观看。</p><div class="control-buttons"><button class="primary-button" id="start-button" type="button" disabled>开始比赛 <span>↗</span></button><button class="primary-button" id="resume-button" type="button" hidden disabled>继续比赛 <span>▶</span></button><button class="secondary-button" id="pause-button" type="button" disabled>暂停</button></div><div class="notice" id="error-notice" role="alert" hidden></div><div class="notice soft" id="command-notice" role="status" hidden></div></section>
+
+      <section class="console-card"><div class="card-heading"><h2>选手配置</h2><span class="verification-tag" id="verification-tag">等待确认</span></div><dl class="configuration"><div><dt>实际模型</dt><dd id="actual-model">尚未确认</dd></div><div><dt>推理档位</dt><dd id="actual-effort">尚未确认</dd></div><div><dt>Fast 状态</dt><dd id="actual-fast">尚未确认</dd></div><div><dt>执行技术</dt><dd id="execution-skill">—</dd></div><div><dt>模型模式</dt><dd id="actual-mode">均衡 · 自主切换</dd></div><div><dt>本地模式</dt><dd>均衡 · 比赛期间固定</dd></div></dl><p class="fine-print" id="verification-detail">以服务返回的实际配置与确认记录为准。</p></section>
+
+      <section class="console-card"><div class="card-heading"><h2>用量与节奏</h2><span class="subtle-label">实际统计</span></div><div class="token-summary"><span class="token-total" id="tokens-total">—</span><span class="token-unit">tokens</span></div><div class="budget-track" role="progressbar" id="budget-progress" aria-label="模型 token 用量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="budget-fill"></div></div><div class="budget-caption"><span id="budget-caption">尚无用量记录</span><span id="budget-percentage">—</span></div><label class="budget-setting" for="token-limit"><span>本轮 token 上限</span><input id="token-limit" type="number" inputmode="numeric" min="1" step="10000" placeholder="由服务配置" aria-describedby="budget-help"></label><p class="fine-print" id="budget-help">达到上限时自动暂停；已开始后沿用保存的预算。</p><div class="metrics-grid"><div><span>模型 / 杆</span><strong id="tokens-per-shot">—</strong></div><div><span>模型 / 局</span><strong id="tokens-per-frame">—</strong></div><div><span>模型平均选杆</span><strong id="model-average-time">—</strong></div><div><span>本地平均选杆</span><strong id="local-average-time">—</strong></div></div><div class="tool-budget"><span>本杆工具调用</span><strong id="tool-calls">—</strong></div><div class="tool-budget"><span>本杆计算耗时</span><strong id="compute-time">—</strong></div></section>
+
+      <section class="console-card activity-card"><div class="card-heading"><h2>球局动态</h2><span class="subtle-label" id="recording-status">等待记录</span></div><ol class="activity-list" id="activity-list"><li class="empty-activity">得分、犯规和模式变化会显示在这里。</li></ol><div class="log-path" id="log-path" title="完整证据日志的位置">完整证据由本地服务保存</div></section>
+    </aside>
+  </main>
+  <footer class="page-footer"><span>PCOL · 模型 + 自主试打系统</span><span>统一物理与规则 · 相同执行误差 · 综合评分不提供给模型</span></footer>
+</body>
+</html>
