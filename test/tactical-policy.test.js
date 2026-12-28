@@ -118,6 +118,33 @@ test('baulk reward has physical minX orientation at both table ends',()=>{
  const baulk=policy.evaluate(s,{kind:'safety'},r(-.9),geometry),black=policy.evaluate(s,{kind:'safety'},r(.9),geometry);
  assert.ok(baulk.features.cueBaulk>.9);assert.ok(black.features.cueBaulk<.1);
 });
+
+test('a protected return beats an open pack leave, but loses to a genuine lock and to a legal red',()=>{
+  const red=ball(1,1,1.12,0),black=ball(21,7,.83,.70);
+  const s={...state(),balls:[ball(0,0,-1.56,.44),red,black],pockets:[],opponentSkill:'strong',rootPlayerIndex:0,
+    bounds:{minX:-1.8,maxX:1.8,minZ:-.9,maxZ:.9}};
+  const leave=(cue,objects=[red,black],pockets=[],seed={kind:'safety'})=>policy.evaluate({...s,pockets},seed,
+    {nextBalls:[cue,...objects],adjudication:{score:0,nextBallOn:2,continueBreak:false}},geometry);
+  const back=leave(ball(0,0,-1.2,.05)),near=leave(ball(0,0,1.045,0));
+  const trapped=leave(ball(0,0,.46,0),[red,ball(21,7,.83,0)]);
+  const pot=policy.evaluate(s,{kind:'attack'},{nextBalls:[ball(0,0,1,.3),black],potted:[1],
+    adjudication:{score:1,nextBallOn:252,continueBreak:true}},geometry);
+  assert.equal(back.features.protectedReturn,true);assert.ok(back.features.safeMiss);
+  assert.ok(trapped.features.opponentSnookered);assert.equal(trapped.features.hasDirectHit,false);
+  assert.ok(near.score<back.score&&back.score<trapped.score&&trapped.score<pot.score);
+  assert.equal(back.score,leave(ball(0,0,-1.2,.05),undefined,[],{kind:'attack',baulkProbe:'pot'}).score);
+  const pockets=[{x:1.8,z:0,r:.05}],long=leave(ball(0,0,-1.2,0),undefined,pockets);
+  const hanger=ball(1,1,1.72,0);
+  const exposed=policy.evaluate({...s,balls:[s.balls[0],hanger,black],pockets},{kind:'safety'},
+    {nextBalls:[ball(0,0,-1.2,0),hanger,black],adjudication:{score:0,nextBallOn:2,continueBreak:false}},geometry);
+  assert.ok(exposed.features.opponentChance>long.features.opponentChance);
+  assert.equal(exposed.features.objectBallLeak,0); // the open red did not move
+  assert.equal(exposed.features.costlyMiss,true);assert.equal(exposed.features.protectedReturn,false);
+  assert.ok(exposed.score<near.score);
+  const looseRed=leave(ball(0,0,-1.2,0),[red,ball(2,1,-1.08,.04),black]);
+  assert.equal(looseRed.features.protectedReturn,false);assert.equal(looseRed.features.safeMiss,false);
+  assert.ok(looseRed.score<back.score);
+});
 test('dead black deficit uses root perspective after opponent pots pink',()=>{
  const s=state();s.rootPlayerIndex=0;s.rules.playerIndex=1;s.rules.ballOn=64;s.scores=[0,15];s.remainingPoints=13;s.balls=[ball(0,0,0,0),ball(6,6,.3,.3),ball(7,7,.5,.5)];
  const out=policy.evaluate(s,{kind:'attack'},{nextBalls:[s.balls[0],s.balls[2]],adjudication:{score:6,nextBallOn:128,continueBreak:true}},geometry);

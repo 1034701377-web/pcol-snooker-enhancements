@@ -19,15 +19,18 @@ function reconstruct(start,end){
   const a=start.data,b=end.data,verdict=b.result,before=a.before,after=b.after;
   if(a.actor!==0||a.controller!=='human'||b.actor!==a.actor||end.turnId!==start.turnId)
     return {reason:'identity-or-pair-mismatch'};
-  if(!before?.balls||!after?.balls||!before.rules||!after.rules||!verdict||
+  if(!Array.isArray(before?.balls)||!Array.isArray(after?.balls)||!before.rules||!after.rules||!verdict||
+      (verdict.respots!=null&&!Array.isArray(verdict.respots))||
       !Array.isArray(a.stroke)||a.stroke.length!==8||!a.stroke.every(Number.isFinite))return {reason:'incomplete-state'};
   if(verdict.foulCode&16)return {reason:'off-table-pot-ambiguous'};
   if(verdict.foulCode&32||verdict.jump?.indeterminate)return {reason:'jump-ruling-uncertain'};
   if(verdict.freeBallNominee!=null||before.rules.freeBallNominee!=null)return {reason:'free-ball'};
   if(![2,4,8,16,32,64,128,252].includes(before.rules.ballOn))return {reason:'nonstandard-target'};
   const power=powerFromSpeed(a.stroke[6]);if(power===null)return {reason:'invalid-native-speed'};
+  if(!before.balls.every(b=>Number.isInteger(b?.i))||!after.balls.every(b=>Number.isInteger(b?.i)))
+    return {reason:'incomplete-balls'};
   const active=before.balls.filter(b=>b.active!==false),endBalls=new Map(after.balls.map(b=>[b.i,b]));
-  if(active.some(b=>!endBalls.has(b.i))||active.some(b=>![b.x,b.y,b.z,b.r].every(Number.isFinite)))
+  if(!active.some(b=>b.n===0)||active.some(b=>!endBalls.has(b.i)||![b.n,b.x,b.y,b.z,b.r].every(Number.isFinite)))
     return {reason:'incomplete-balls'};
   const removed=active.filter(b=>endBalls.get(b.i).active===false).map(b=>b.i);
   // With off-table shots excluded, colour respots are physical pots. Misses with
@@ -84,10 +87,9 @@ function load(logDir=path.join(root,'.local/matches')){
   return {total,excluded,frames};
 }
 
-const clamp=v=>Math.max(.03,Math.min(.97,v));
 function prediction(profile,evidence){
   const angle=evidence.range==='long'?profile.longAngle:profile.angle;
-  return clamp(evidence.tolerance/(Math.sqrt(3)*angle*evidence.factor));
+  return Model.potLikelihood(angle,evidence);
 }
 function loss(rows){
   if(!rows.length)return {samples:0};
@@ -100,7 +102,7 @@ function evaluate(training,heldOut,table){
   for(const o of heldOut){
     const evidence=intent.classify(o,table,geometry,skill);
     if(evidence.route){
-      const y=Number(o.potted.includes(evidence.route.targetIndex));
+      const y=Number(!o.foulCode&&o.potted.includes(evidence.route.targetIndex));
       for(const [name,m] of [['cold',cold],['history',history]]){
         const p=prediction(m.profile(),evidence);
         scores[name].push({frameId:o.frameId,range:evidence.range,y,brier:(p-y)**2,logLoss:-Math.log(y?p:1-p)});
@@ -127,7 +129,10 @@ function analyze(logDir){
   const heldOut=heldFrames.flatMap(f=>f.observations);
   const evaluation=evaluate(training,heldOut,table),seed=create(),classifications={};
   const historical=eligible.filter(f=>f.at<firstOnline.at).flatMap(f=>f.observations);
-  for(const o of historical){const evidence=seed.observe(o,table);count(classifications,evidence.used?evidence.range:evidence.reason);}
+  for(const o of historical){
+    const evidence=seed.observe(o,table);
+    count(classifications,evidence?.used?evidence.range:evidence?.reason||'invalid-observation');
+  }
   const agreement=[];
   // Compare the reconstruction to the original logged, outcome-blind decisions.
   const expected=firstOnline.onlineUpdates.flatMap(r=>r.data.observations||[]);
@@ -170,4 +175,4 @@ if(require.main===module){
   if(output)fs.writeFileSync(path.resolve(output),JSON.stringify(result,null,2)+'\n');
   console.log(JSON.stringify({...result,seed:undefined,sources:undefined},null,2));
 }
-module.exports={powerFromSpeed,reconstruct,load,analyze,mergeAim};
+module.exports={powerFromSpeed,reconstruct,load,analyze,mergeAim,evaluate};

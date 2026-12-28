@@ -19,6 +19,21 @@ const PCOLTacticalPolicy = (() => {
   function routeQuality(route,scale) {
     return clamp((route.cut||.15)**1.5/(1+2*(route.travel||0)/scale));
   }
+  function potQuality(state,route,cue,target,scale){
+    const base=routeQuality(route,scale),pocket=state.pockets?.[route.pocketIndex];
+    const level=skill().forPlayer(state);
+    if(!level||!target||!pocket?.r||!route.direction||route.plant||route.doubleShot)return base;
+    const shot={direction:route.direction,power:.3,vertical:0};
+    const sigma=skill().describe(state,{...route,shot},level).angleSigma;
+    const object=dist(target,pocket),travel=route.travel||dist(cue,target)+object;
+    const diameter=(cue.r||.026)+(target.r||.026);
+    // Across both legs a cue error displaces contact by Lcue * error.
+    // The red then magnifies it by Lobject / (diameter * cut). Retain
+    // the previous distance bound on hangers and very short approaches.
+    const lever=Math.max(0,travel-object)*object/diameter;
+    const tolerance=Math.atan2(Math.max(0,pocket.r-(target.r||.026))*(route.cut||.15),Math.max(.01,travel,lever));
+    return base*clamp(tolerance/(Math.sqrt(3)*sigma));
+  }
   function aggregate(state,values) {
     const context=analyze(state),mean=values.reduce((a,b)=>a+b,0)/values.length;
     const downside=Math.max(0,mean-Math.min(...values));
@@ -35,15 +50,7 @@ const PCOLTacticalPolicy = (() => {
       const target=on.find(b=>b.i===potId)||on.find(b=>b.i===r.targetIndex),nominee=state.rules?.freeBallNominee===r.targetIndex;
       const mask=state.rules?.ballOn||0,nominated=state.rules?.nominatedColour;
       const points=nominee?(mask===2?1:mask===252?(nominated||target?.n||2):Math.max(0,...[2,3,4,5,6,7].filter(n=>mask&(1<<n)))):target?.n||0;
-      let quality=routeQuality(r,scale);
-      const level=skill().forPlayer(state);
-      const pocket=state.pockets?.[r.pocketIndex];
-      if(level&&target&&pocket?.r&&r.direction&&!r.plant&&!r.doubleShot){
-        const shot={direction:r.direction,power:.3,vertical:0};
-        const uncertainty=skill().describe(state,{...r,shot},level);
-        const tolerance=Math.atan2(Math.max(0,pocket.r-(target.r||.026))*(r.cut||.15),Math.max(.01,r.travel||dist(cue,target)+dist(target,pocket)));
-        quality*=clamp(tolerance/(Math.sqrt(3)*uncertainty.angleSigma));
-      }
+      const quality=potQuality(state,r,cue,target,scale);
       return {...r,quality,pointValue:quality*points};
     }).sort((a,b)=>b.pointValue-a.pointValue);
     const best=routes[0],alternative=routes.find(r=>r.targetIndex!==best?.targetIndex);
@@ -164,7 +171,9 @@ const PCOLTacticalPolicy = (() => {
     // Only the continuation proxy changes. Scored points, fouls and verified
     // physics outcomes remain untouched; sparse evidence shrinks toward zero.
     const positionAdjustment=position?Math.max(-.2,Math.min(.2,position.adjustment)):0;
-    const leaf=(after.pointValue||0)*(1+positionAdjustment)+.6*(after.alternative||0)+.25*Math.min(2,after.alternativeTargets||0);
+    const alternative=after.alternative||0;
+    const leaf=(after.pointValue||0)*(1+positionAdjustment)+.6*alternative+
+      Math.min(.25,alternative)*Math.min(2,after.alternativeTargets||0);
     let futureValue=stays?leaf:-leaf;
     const baseScores=state.scores||state.rules?.scores||[0,0];
     const derivedScores=baseScores.map((score,index)=>score+(points>0&&index===actor?points:points<0&&index!==actor?-points:0));
@@ -190,7 +199,7 @@ const PCOLTacticalPolicy = (() => {
       return stays?0:leakRoutes.reduce((best,route)=>{
         const target=displacedLegal.find(b=>b.i===route.targetIndex);
         const proximity=target?Math.max(0,...(next.pockets||[]).map(p=>clamp(1-dist(target,p)/(.18*scale)))):0;
-        return Math.max(best,routeQuality(route,scale)*(1+proximity));
+        return Math.max(best,potQuality(next,route,cue,target,scale)*(1+proximity));
       },0);
     })();
     const stillNeedsSnookers=Number.isFinite(remaining)&&-margin>remaining;
@@ -207,11 +216,35 @@ const PCOLTacticalPolicy = (() => {
     const scoringDiscount=stillNeedsSnookers&&netPoints>0?(shallowComeback?-.15*netPoints:-.85*netPoints):0;
     if(stillNeedsSnookers&&futureValue>0)futureValue*=shallowComeback?.75:.15;
     const incomingSign=nextRules.playerIndex===root?1:-1;
-    const effectiveLeak=clinchAfter?objectBallLeak*.2:objectBallLeak;
-    const defensiveValue=verdict.continueBreak?0:-incomingSign*((cueBaulk+after.rail)*(1-Math.min(1,effectiveLeak))-3*effectiveLeak);
+    // Compare the actual leave, including a pot on an untouched red. A cue
+    // in baulk beside a loose red is not a long safety. A genuine block at
+    // the black end can be stronger than any open-table return to baulk.
+    const redSafety=!candidate?.opening&&!terminal&&!verdict.foulCode&&points===0&&
+      nextRules.ballOn===2&&cue&&bounds&&liveRedsAfter>0;
+    const nearestRed=redSafety?Math.min(...live.filter(b=>b.n===1).map(b=>dist(cue,b))):0;
+    const separation=redSafety?clamp((nearestRed/scale-.15)/.4):0;
+    const deep=clamp((cueBaulk-.54)/.26);
+    const danger=Math.max(after.bestQuality||0,objectBallLeak);
+    // Only the excess above an easy chance counts as exposure here. The
+    // ordinary value of an untouched target is already in the next visit.
+    const exposure=redSafety?.5*Math.max(0,danger-.35):0;
+    const effectiveLeak=Math.max(exposure,objectBallLeak)*(clinchAfter?.2:1);
+    const longReturn=!!redSafety&&deep>.45&&separation>.5;
+    const protectedReturn=longReturn&&danger<.22;
+    let control=cueBaulk+after.rail;
+    if(redSafety){
+      const blocked=after.hasDirectHit===false?.97:after.snookered?.72:0;
+      const restricted=.12*cueBaulk+.20*after.rail+.20*after.buried+.12*separation+.44*deep*separation;
+      // Keep every ordinary red safety below a red scored, and remove the
+      // positional credit by the existing costly-miss threshold.
+      control=Math.max(blocked,Math.min(.89,restricted))*(1-clamp((danger-.12)/.23));
+    }
+    const defensiveValue=verdict.continueBreak?0:-incomingSign*(control*(1-Math.min(1,effectiveLeak))-3*effectiveLeak);
     const openingBonus=candidate?.opening&&!verdict.foulCode&&!stays&&bounds&&cue?
       (cueBaulk>=.68?2.5*cueBaulk*(1-Math.min(1,after.best*2)):-5*Math.max(0,.6-cueBaulk)):0;
-    const safeMiss=!verdict.foulCode&&points===0&&!stays&&after.best<.22&&objectBallLeak<.25&&(cueBaulk>=.55||after.rail>=.5||after.snookered===true);
+    const safeMiss=!verdict.foulCode&&points===0&&!stays&&after.best<.22&&objectBallLeak<.25&&
+      (redSafety?protectedReturn||after.snookered===true||after.hasDirectHit===false||after.rail>=.5&&separation>.25:
+        cueBaulk>=.55||after.rail>=.5||after.snookered===true);
     const costlyMiss=!verdict.foulCode&&points===0&&!stays&&(after.best>=.35||objectBallLeak>=.35);
     const twoWayPotential=!verdict.foulCode&&points>0&&stays&&(cueBaulk>=.58||after.rail>=.55);
     const immediateCost=-recoveryCost+resourceValue+defensiveValue+scoringDiscount+clinchBonus+openingBonus;
@@ -220,7 +253,7 @@ const PCOLTacticalPolicy = (() => {
     Object.assign(features,{netPoints,immediateCost,futureValue,terminalValue,nextPlayerIndex:nextRules.playerIndex,routeQualityProxy:1-difficulty,
       snookered:after.snookered,opponentSnookered:!stays&&after.snookered===true,selfSnookered:stays&&after.snookered===true,
       hasDirectHit:after.hasDirectHit,remainingPoints:remaining,recoveryCost,effect,blockersBefore,blockersAfter,blockerDelta,resourceValue,stillNeedsSnookers,shallowComeback,clinchAfter,scoringDiscount,shadowBefore,shadowAfter,shadowDelta,lostObjects,earlyFrameReason:early?.reason||null,
-      cueBaulk,objectBallLeak,mobility:stays?after.mobility||0:0,safeMiss,costlyMiss,twoWayPotential,displacedObjectBallIds:displaced.map(b=>b.i),mathematicallyDead});
+      cueBaulk,objectBallLeak,longReturn,protectedReturn,nearestRed,mobility:stays?after.mobility||0:0,safeMiss,costlyMiss,twoWayPotential,displacedObjectBallIds:displaced.map(b=>b.i),mathematicallyDead});
     return {score:netPoints+immediateCost+futureValue+terminalValue,netPoints,immediateCost,futureValue,terminalValue,features};
   }
   function estimate(state,geometry) {

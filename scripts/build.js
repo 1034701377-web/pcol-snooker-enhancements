@@ -35,7 +35,8 @@ const practice = read('src/practice-editor.js').replace(/\nmodule\.exports = PCO
 const trialShot = read('src/trial-shot.js').replace(/\nif \(typeof module[^\n]+\n?$/,'\n');
 const trialWorker = read('src/trial-worker.js').replace(/\nmodule\.exports = PCOLTrialWorker;\s*$/,'\n');
 const trial = read('src/trial-simulator.js').replace(/\nmodule\.exports = PCOLTrial;\s*$/,'\n');
-const searchGeometry = read('src/search-geometry.js').replace(/\nif\(typeof module[^\n]+\n?$/,'\n');
+const escapeLines = read('src/escape-lines.js').replace(/\nif\(typeof module[^\n]+\n?$/,'\n');
+const searchGeometry = escapeLines+'\n'+read('src/search-geometry.js').replace(/\nif\(typeof module[^\n]+\n?$/,'\n');
 const tactical = read('src/tactical-policy.js').replace(/\nif\(typeof module[^\n]+\n?$/,'\n');
 const tacticalBrain = read('src/tactical-brain.js').replace(/\nif\(typeof module[^\n]+\n?$/,'\n');
 const skill = read('src/shot-skill.js').replace(/\nif\(typeof module[^\n]+\n?$/,'\n');

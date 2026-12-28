@@ -1,5 +1,5 @@
 const test=require('node:test'),assert=require('node:assert/strict');
-const {powerFromSpeed,reconstruct,mergeAim}=require('../scripts/player-profile-history');
+const {powerFromSpeed,reconstruct,mergeAim,evaluate}=require('../scripts/player-profile-history');
 const Model=require('../src/opponent-model'),geometry=require('../src/search-geometry'),skill=require('../src/shot-skill');
 
 test('historical reconstruction recovers native power, respotted colours and misses without using the result as intent',()=>{
@@ -8,9 +8,27 @@ test('historical reconstruction recovers native power, respotted colours and mis
   const start={turnId:'4',data:{actor:0,controller:'human',before:{balls,rules:{ballOn:252}},stroke:[-.026,.90625,0,1,0,0,40,.005]}};
   const end={turnId:'4',data:{actor:0,result:{score:7,foulCode:0,respots:[21]},after:{balls,rules:{ballOn:2}}}};
   assert.deepEqual(reconstruct(start,end).observation.potted,[21]);
+  const noCue=structuredClone(start);noCue.data.before.balls.shift();
+  assert.equal(reconstruct(noCue,end).reason,'incomplete-balls');
+  const damaged=structuredClone(end);damaged.data.after.balls[1]=null;
+  assert.equal(reconstruct(start,damaged).reason,'incomplete-balls');
   const miss=structuredClone(end);Object.assign(miss.data.result,{score:0,respots:[]});
   assert.deepEqual(reconstruct(start,miss).observation.potted,[]);
   miss.data.result.foulCode=16;assert.equal(reconstruct(start,miss).reason,'off-table-pot-ambiguous');
+});
+
+test('offline scoring uses the live angular model and counts an in-off as a failed attack',()=>{
+  const table={bounds:{minX:-1.8,maxX:1.8,minZ:-.9,maxZ:.9},pockets:[{x:1.8,z:0,r:.05}]};
+  const before={rules:{ballOn:2,playerIndex:0},balls:[{i:0,n:0,active:true,x:-1,y:.90625,z:0,r:.02625},{i:1,n:1,active:true,x:1,y:.90625,z:0,r:.02625}]};
+  const o={id:1,actor:0,controller:'human',guideMode:'native',before,stroke:[-1.02625,.90625,0,1,0,0,20,.005],power:.3,potted:[1,0],foulCode:8};
+  const evidence=require('../src/shot-intent').classify(o,table,geometry,skill);
+  assert.equal(evidence.range,'long');
+  const model=Model.create({playerIndex:0,guideMode:'native',geometry,skill});
+  const p=Model.potLikelihood(model.profile().longAngle,evidence);
+  const {cold,history}=evaluate([], [o],table);
+  assert.equal(cold.all.samples,1);assert.equal(cold.all.pots,0);
+  assert.equal(cold.long.brier,p**2);assert.equal(cold.long.logLoss,-Math.log(1-p));
+  assert.deepEqual(cold,history);
 });
 
 test('historical merge equals chronological aim learning and retains live IDs, dimensions, tempo and balance',()=>{

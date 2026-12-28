@@ -10,8 +10,9 @@ test('fully screened arena opening gains bounded multi-cushion recovery seeds',(
   assert.equal(geometry.generate(s).length,0);
   assert.equal(geometry.generateRecovery(s).length,0);
   const seeds=geometry.generateRecovery(s,{multiCushion:true});
-  assert.equal(seeds.length,90);
-  assert.ok(seeds.every(c=>c.label==='两库解球'&&c.targetIndex>=1&&c.targetIndex<=15));
+  assert.ok(seeds.length>0&&seeds.length<=96);
+  assert.deepEqual(seeds.slice(0,2).map(c=>c.label),['两库解球','三库解球']);
+  assert.ok(seeds.every(c=>['两库解球','三库解球'].includes(c.label)&&c.targetIndex>=1&&c.targetIndex<=15));
   assert.ok(seeds.every(c=>c.shot.side===0&&c.shot.vertical===0&&c.shot.elevation===0&&c.shot.power<=.85));
   assert.equal(new Set(seeds.map(c=>JSON.stringify(c.shot))).size,seeds.length);
 });
@@ -20,6 +21,70 @@ test('thin safety can pass the edge when the centre line is blocked',()=>{
   const s=state();s.balls.push(ball(2,2,-.045,.25));
   assert.equal(geometry.clear(s,s.balls[0],s.balls[1],.03,[0,1]),false);
   assert.ok(geometry.generate(s).some(c=>c.kind==='safety'&&c.label==='薄球防守'));
+});
+
+test('thin contacts use the signed impact parameter and stop at the real collision',()=>{
+  const cue=ball(0,0,0,0),red=ball(1,1,1,0),past=ball(21,7,1.015,.103);
+  const s={balls:[cue,red,past]},r=cue.r+red.r;
+  // Extending a straight segment to the offset at the centre of the red
+  // would falsely reject this clip because the black lies past impact.
+  assert.equal(geometry.clear(s,cue,{x:1,z:.82*r},cue.r,[0,1]),false);
+  for(const k of [.82,-.82,.89,-.89,.945,-.945]){
+    const hit=geometry.thinContact({balls:[cue,red]},cue,red,k);
+    assert.ok(Math.abs(hit.direction.z-k*r)<1e-12);
+    assert.ok(Math.abs(Math.hypot(hit.contact.x-red.x,hit.contact.z-red.z)-r)<1e-12);
+    assert.ok(hit.contact.x<red.x);
+  }
+  assert.ok(geometry.thinContact(s,cue,red,.82));
+  s.balls.push(ball(19,5,.5,.024));
+  assert.equal(geometry.thinContact(s,cue,red,.82),null);
+});
+
+test('coverage brackets both pack edges with centre-ball pace and retains direct pot lines',()=>{
+  const s={bounds:{minX:-1.7969,maxX:1.7969,minZ:-.8971,maxZ:.8971},
+    rules:{ballOn:2,playerIndex:1,nRounds:4},pockets:[],
+    balls:[[0,0,-1.56,.44],[2,1,.961,-.026],[3,1,.961,.026],[7,1,1.052,-.079],
+      [11,1,1.097,-.105],[15,1,1.097,.105],[19,5,0,0],[21,7,1.42,0]]
+      .map(row=>({...ball(...row),r:.02625}))};
+  const generated=geometry.generate(s),short=generated.slice(0,36).filter(c=>c.baulkProbe==='thin');
+  assert.ok(generated.length<=96&&short.length<=10);
+  for(const [i,sign] of [[11,-1],[15,1]]){
+    for(const [k,p] of [[.82,.54],[.82,.61],[.89,.54],[.945,.46],[.945,.54]]){
+      const c=short.find(c=>c.targetIndex===i&&c.thin===sign*k&&c.shot.power===p);
+      assert.ok(c);assert.equal(c.shot.side,0);assert.equal(c.shot.vertical,0);
+    }
+  }
+  assert.ok(geometry.generate({...s,rules:{...s.rules,inHand:1}}).every(c=>!c.baulkProbe));
+  s.balls=[ball(0,0,-.63,.45),ball(1,1,1.07,-.21),ball(2,1,1.20,-.2)];
+  s.pockets=[{x:1.8,z:-.92,r:.054},{x:1.8,z:.92,r:.054}];
+  const seeds=geometry.generate(s).slice(0,36),pots=seeds.filter(c=>c.baulkProbe==='pot');
+  assert.ok(pots.length&&pots.length<=2);
+  for(const pot of pots){
+    const plain=seeds.find(c=>!c.baulkProbe&&c.kind==='attack'&&c.targetIndex===pot.targetIndex&&c.pocketIndex===pot.pocketIndex);
+    assert.ok(plain);assert.deepEqual(pot.shot.direction,plain.shot.direction);
+    assert.ok(plain.shot.power<pot.shot.power);assert.equal(pot.shot.side,0);
+  }
+});
+
+test('return pace is adjusted from two legal leaves on the same line only',()=>{
+  const s={bounds:{minX:-1.7969,maxX:1.7969,minZ:-.8971,maxZ:.8971},
+    dArea:{center:{x:-1.04,z:0}},rules:{ballOn:2,playerIndex:1,nRounds:9},
+    balls:[ball(0,0,-.63,.45),ball(1,1,1.07,-.21),ball(2,1,1.2,-.2)]};
+  function line(power,x){
+    const seed=geometry.generate(s).find(c=>c.targetIndex===1&&c.thin===-.82&&c.shot.power===power);
+    return {...seed,id:String(power),outcome:{firstHits:[1],score:0,foulCode:0,cue:{x,z:.55}}};
+  }
+  const lo=line(.54,.73),hi=line(.61,-.15);
+  const extra=geometry.returnPace(s,[lo,hi]);
+  assert.equal(extra.length,1);
+  assert.ok(extra[0].shot.power>.67&&extra[0].shot.power<.71);
+  assert.deepEqual(extra[0].shot.direction,hi.shot.direction);
+  assert.equal(extra[0].shot.side,0);assert.equal(extra[0].shot.vertical,0);
+  const inside=geometry.returnPace(s,[line(.54,-.93),line(.61,-1.76)]);
+  assert.equal(inside.length,1);assert.ok(inside[0].shot.power>.54&&inside[0].shot.power<.61);
+  assert.deepEqual(geometry.returnPace(s,[lo,{...hi,thin:.82}]),[]);
+  assert.deepEqual(geometry.returnPace(s,[lo,{...hi,outcome:{...hi.outcome,foulCode:8}}]),[]);
+  assert.deepEqual(geometry.returnPace(s,[lo,line(.61,.8)]),[]);
 });
 
 test('colour seeds carry nomination and bounded recovery and refinement preserve adapter limits',()=>{

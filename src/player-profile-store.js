@@ -8,11 +8,14 @@ const PCOLPlayerProfileStore=(()=>{
     return c?.schema===2&&c.playerIndex===0&&c.guideMode==='native'&&
       ['revision','lastId','seen','ignored'].every(k=>counter(c[k]))&&
       ['global','standard','long'].every(k=>c[k]&&['slow','recent'].every(a=>Array.isArray(c[k][a])&&c[k][a].length===5&&c[k][a].every(Number.isFinite))&&
-        Number.isFinite(c[k].weight)&&c[k].weight>=0&&['attempts','pots','fouls'].every(a=>counter(c[k][a])))&&
-      Array.isArray(c.tempo)&&c.tempo.length<=64&&c.tempo.every(Number.isFinite)&&c.dimensions&&
-      Object.values(c.dimensions).every(d=>['sum','weight','recent','attempts'].every(k=>Number.isFinite(d[k])))&&
+        Number.isFinite(c[k].weight)&&c[k].weight>=0&&['attempts','pots','fouls'].every(a=>counter(c[k][a]))&&
+        c[k].pots<=c[k].attempts&&c[k].fouls<=c[k].attempts)&&
+      Array.isArray(c.tempo)&&c.tempo.length<=64&&c.tempo.every(Number.isFinite)&&!!c.dimensions&&
+      typeof c.dimensions==='object'&&!Array.isArray(c.dimensions)&&Object.values(c.dimensions).every(d=>
+        d&&counter(d.attempts)&&Number.isFinite(d.weight)&&d.weight>=0&&Number.isFinite(d.sum)&&Number.isFinite(d.recent))&&
       p?.kind==='player-profile'&&p.playerIndex===c.playerIndex&&p.guideMode===c.guideMode&&p.revision===c.revision&&
-      ['angle','longAngle','confidence'].every(k=>Number.isFinite(p[k]))&&Number.isFinite(value.balance);
+      ['angle','longAngle'].every(k=>Number.isFinite(p[k])&&p[k]>0)&&
+      Number.isFinite(p.confidence)&&p.confidence>=0&&p.confidence<=1&&Number.isFinite(value.balance);
   }
   const valid=r=>r?.schema===1&&Number.isFinite(r.updatedAt)&&validValue(r.value);
   function newer(a,b){
@@ -52,8 +55,12 @@ const PCOLPlayerProfileStore=(()=>{
     const session=now().toString(36)+'_'+Math.random().toString(36).slice(2,10);
     let journalWrites=Promise.resolve();
     const notify=()=>onChange({...status});
-    try{record=newer(readLocal(),null);if(!record){const value=readLegacy();if(validValue(value))record={schema:1,updatedAt:0,value};}}
+    try{record=newer(readLocal(),null);}
     catch(_){status.error='local_read_failed';}
+    if(!record){
+      try{const value=readLegacy();if(validValue(value))record={schema:1,updatedAt:0,value};}
+      catch(_){status.error='local_read_failed';}
+    }
     function persist(){
       if(!record)return;
       try{writeLocal(record);status.local=true;status.error=null;}

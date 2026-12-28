@@ -193,6 +193,62 @@ test('two-way shot with safe miss discounts downside risk and strong pot beats z
 });
 
 
+test('a scoring return on the same pocket line gets paired trials against a costly miss',async()=>{
+  const shots=[.2,.21,.22,.23,.24,.25,.57].map((power,i)=>({...seed('attack',power),targetIndex:power===.57?1:i+1,pocketIndex:0}));
+  shots.push(seed('safety',.28));
+  const trial={snapshot,cancel(){},simulate:async shot=>{
+    const running=shot.power===.57,safety=shot.power===.28,pot=!safety&&(!shot.side||running&&shot.side>0);
+    const safe=!pot&&(running||safety);
+    return result({potted:pot?[1]:[],adjudication:{score:pot?1:0,foulCode:0,nextBallOn:pot?252:2,continueBreak:pot},
+      value:pot?(running?2:6):safe?.4:-2,features:{safeMiss:safe,costlyMiss:!pot&&!safe,
+        twoWayPotential:pot&&running,cueBaulk:running?.85:.27,effect:pot?'attack':safe?'contain':'exposure'}});
+  }};
+  const geometry={generate:()=>shots,evaluate:(_s,_c,r)=>({score:r.value,features:r.features})};
+  const skill={describe:()=>({}),perturb:(shot,_profile,random)=>({...shot,side:random()-.5})};
+  const found=await Search.create({getTrial:()=>trial,getState:s=>({rules:s.rules}),geometry,skill}).run({riskSamples:2});
+  assert.equal(found.selected.shot.power,.57);assert.equal(found.selected.risk.twoWay,true);
+  assert.equal(found.selected.risk.potRate,.5);assert.equal(found.selected.risk.safeMissRate,.5);
+  assert.equal(found.selected.features.twoWayBonus,0);
+  assert.ok(found.counts.riskTrials<=16);
+});
+
+test('a scratch on a pack edge cannot discard a safer pace on the same red',async()=>{
+  const shots=[.54,.61,.23,.24,.25,.27,.29].map((power,i)=>({...seed('safety',power),targetIndex:i<2?1:i+1}));
+  const trial={snapshot,cancel(){},simulate:async shot=>{
+    const back=shot.power>.5,scratch=shot.power===.54&&shot.side>0;
+    return result({potted:scratch?[0]:[],adjudication:{score:scratch?-4:0,foulCode:scratch?8:0,nextBallOn:2,continueBreak:false},
+      value:scratch?-4:shot.power===.54?.85:back?.72:shot.side?.2:.78,
+      features:{longReturn:back,protectedReturn:back&&!scratch,safeMiss:back&&!scratch,effect:'contain'}});
+  }};
+  const geometry={generate:()=>shots,evaluate:(_s,_c,r)=>({score:r.value,features:r.features})};
+  const skill={describe:()=>({}),perturb:(shot,_profile,random)=>({...shot,side:random()-.5})};
+  const found=await Search.create({getTrial:()=>trial,getState:s=>({rules:s.rules}),geometry,skill}).run({riskSamples:2});
+  assert.equal(found.selected.shot.power,.61);assert.equal(found.selected.risk.foulRate,0);
+  assert.equal(found.selected.risk.potRate,0);assert.equal(found.selected.risk.safeMissRate,1);
+  assert.equal(found.selected.risk.twoWay,false);assert.ok(found.counts.riskTrials<=16);
+});
+
+test('an incomplete third line cannot erase a scratch measured on a fully paired candidate',async()=>{
+  const shots=[.20,.30,.40].map((power,i)=>({...seed('safety',power),targetIndex:i+1}));
+  const trial={snapshot,cancel(){},simulate:async shot=>{
+    const high=shot.side>0;
+    if(high&&shot.power===.40)return result({status:'incomplete'});
+    const foul=high&&shot.power===.20;
+    return result({potted:foul?[0]:[],adjudication:{score:foul?-4:0,foulCode:foul?8:0,nextBallOn:2,continueBreak:false},
+      value:foul?-4:shot.power===.20?.9:shot.power===.30?.65:.1});
+  }};
+  const geometry={generate:()=>shots,evaluate:(_s,_c,r)=>({score:r.value,features:{effect:'contain'}})};
+  const skill={describe:()=>({}),perturb:(shot,_profile,random)=>({...shot,side:random()-.5})};
+  trial.simulateFrom=async()=>result();
+  const continuation={evaluate:async()=>({scoreDelta:0,summary:{coverage:'covered',depth:1}})};
+  const found=await Search.create({getTrial:()=>trial,getState:s=>({rules:s.rules}),geometry,skill,continuation}).run({riskSamples:2});
+  assert.equal(found.selected.shot.power,.30);
+  assert.deepEqual(found.selected.evidence.comparison.sampleIndices,[0,1]);
+  const risky=found.candidates.find(c=>c.shot.power===.20);
+  assert.equal(risky.risk.foulRate,.5);assert.ok(risky.score<0);
+  assert.ok(found.counts.riskTrials<=16);
+});
+
 test('earlier verified route survives optimistic new variants and their failed samples',async()=>{
  const primaryIntent={task:'position',targetId:4},fallbackIntent={task:'contain',targetId:6};
  const shot=(target,power)=>({...seed('attack',power),targetIndex:target,pocketIndex:1});

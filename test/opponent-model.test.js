@@ -66,3 +66,63 @@ test('valid stroke analysis intent is reused; incomplete cached evidence falls b
   model.observe(observation(3,[],{intentSchema:1,intent:{reason:'unknown-cache'}}),table);
   assert.equal(classifications,2);assert.equal(model.profile().attempts,3);
 });
+
+test('in-offs do not count as successful pots or provide false aim evidence',()=>{
+  const model=create(),initial=model.profile();
+  const result=model.observe(observation(1,[1,0],{foulCode:8,points:-4}),table);
+  assert.equal(result.used,true);
+  assert.equal(result.potted,false);
+  const {global,long}=model.checkpoint();
+  for(const c of [global,long]){
+    assert.equal(c.attempts,1);assert.equal(c.pots,0);assert.equal(c.fouls,1);
+  }
+  assert.equal(model.profile().confidence,0);
+  assert.equal(model.profile().longAngle,initial.longAngle);
+});
+
+test('a routine tap-in carries much less evidence than missing the same ball',()=>{
+  const easy=structuredClone(before);
+  easy.balls[0].x=1.3;easy.balls[1].x=1.5;
+  const made=create(),missed=create(),regular=create();
+  for(let id=1;id<=30;id++){
+    const shot={before:easy,stroke:[1.27375,.90625,0,1,0,0,12,.005]};
+    made.observe(observation(id,[1],shot),table);
+    missed.observe(observation(id,[],shot),table);
+    regular.observe(observation(id,[1]),table);
+  }
+  const a=made.profile(),b=missed.profile(),c=regular.profile();
+  assert.equal(a.attempts,30);assert.equal(a.longAttempts,0);
+  assert.ok(a.confidence<.1);assert.ok(b.confidence>3*a.confidence);
+  assert.ok(c.confidence>3*a.confidence);
+  assert.ok(Model.execution(b,'matched').angle>Model.execution(a,'matched').angle);
+  assert.equal(missed.checkpoint().global.pots,0);
+  assert.deepEqual(create(missed.checkpoint()).profile(),b);
+});
+
+test('practice and malformed observations cannot poison the live watermark or a control dimension',()=>{
+  const model=Model.create({playerIndex:0,guideMode:'cue-only',geometry,skill,policy:Policy});
+  for(const obs of [observation(1,[],{practice:true}),observation(NaN),observation(2,[],{before:null}),
+    observation(3,null),observation(4,[],{stroke:[0,0,0,Infinity,0,0,20,.005]}),
+    observation(5,[NaN]),observation(6,[],{before:{...before,balls:[null]}}),
+    observation(7,[],{before:{...before,balls:before.balls.slice(1)}}),
+    observation(8,[],{stroke:{some:1}})]){
+    assert.equal(model.observe(obs,table),null);
+  }
+  assert.equal(model.observe(observation(9,[1]),{...table,pockets:[{x:1.8,z:0}]}),null);
+  assert.equal(model.checkpoint().lastId,0);
+  model.observe(observation(1,[],{power:.1,after:{rules:{ballOn:2},balls:[]}}),table);
+  assert.equal(model.profile().dimensions.safety,undefined);
+  assert.ok(model.observe(observation(2,[1]),table).used);
+  assert.equal(model.profile().attempts,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(model.checkpoint())),model.checkpoint());
+});
+
+test('damaged angle fields cannot propagate a non-finite delivery or collapse the difficulty order',()=>{
+  for(const values of [{angle:-1,longAngle:0,confidence:1},{angle:NaN,longAngle:Infinity,confidence:-1}]){
+    const profile={...create().profile(),...values};
+    const levels=['easy','matched','challenge'].map(level=>Model.execution(profile,level,NaN));
+    for(const k of ['angle','longAngle']){
+      assert.ok(levels[0][k]>levels[1][k]&&levels[1][k]>levels[2][k]&&levels[2][k]>0);
+    }
+  }
+});

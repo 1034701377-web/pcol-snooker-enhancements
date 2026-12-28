@@ -7,6 +7,27 @@ const PCOLOpponentModel=(()=>{
   const angles=[.0004,.0008,.0016,.0032,.0064],prior=[.1,.35,.35,.15,.05];
   const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
   const intent=typeof PCOLShotIntent!=='undefined'?PCOLShotIntent:require('./shot-intent');
+  // The old clipped uniform window made every hypothesis return exactly
+  // .97 on short shots. A smooth tail lets a routine pot say very little
+  // while a miss can still distinguish a loose stroke from a steady one.
+  function potLikelihood(angle,{tolerance,factor}){
+    return .03+.94*tolerance/Math.hypot(tolerance,Math.sqrt(3)*angle*factor);
+  }
+  function aimEvidence(observation,evidence){
+    const made=observation.potted.includes(evidence.route.targetIndex);
+    const success=made&&!observation.foulCode;
+    // An in-off can ruin a well-aimed pot. Count the foul on the scorecard,
+    // but don't infer an angular error (or a successful attack) from it.
+    const logs=angles.map(angle=>{
+      if(made&&!success)return 0;
+      const p=potLikelihood(angle,evidence);
+      return Math.log(success?p:1-p);
+    });
+    // Credit at most one bit of likelihood contrast per observation.
+    // The log update itself retains the original tempered likelihood.
+    const bits=Math.abs(logs[0]-logs.at(-1))/Math.LN2;
+    return {success,logs,weight:.65*Math.min(1,bits)};
+  }
   function cachedIntent(observation,table){
     const value=observation.intent;
     if(observation.intentSchema!==1||!value||typeof value.reason!=='string')return null;
@@ -15,14 +36,17 @@ const PCOLOpponentModel=(()=>{
     return value.reason==='direct-attack'&&['standard','long'].includes(value.range)&&
       Number.isFinite(value.factor)&&value.factor>0&&Number.isFinite(value.tolerance)&&value.tolerance>=0&&
       Number.isInteger(value.route.pocketIndex)&&!!table.pockets?.[value.route.pocketIndex]&&
-      observation.before.balls.some(ball=>ball.i===value.route.targetIndex&&ball.active!==false)?value:null;
+      observation.before.balls.some(ball=>ball.i===value.route.targetIndex&&ball.n>0&&ball.active!==false)?value:null;
   }
+  const validLayout=state=>!!state?.rules&&Array.isArray(state.balls)&&state.balls.every(b=>
+    b&&(b.active===false||[b.i,b.n,b.x,b.z].every(Number.isFinite)));
   const cell=()=>({slow:angles.map(()=>0),recent:angles.map(()=>0),weight:0,attempts:0,pots:0,fouls:0});
   function create({checkpoint,playerIndex,guideMode,geometry,skill,policy}) {
     const saved=checkpoint?.schema===2&&checkpoint.playerIndex===playerIndex&&checkpoint.guideMode===guideMode;
     const data=saved?structuredClone(checkpoint):{schema:2,playerIndex,guideMode,revision:0,lastId:0,
       seen:0,ignored:0,global:cell(),standard:cell(),long:cell(),dimensions:{},tempo:[]};
     function learn(key,outcome,reference,weight){
+      if(!Number.isFinite(outcome)||!Number.isFinite(reference))return;
       const d=data.dimensions[key]||={sum:0,weight:0,recent:0,attempts:0};
       d.sum=.995*d.sum+weight*(outcome-reference);d.weight=.995*d.weight+weight;
       d.recent=.85*d.recent+.15*(outcome-reference);d.attempts++;
@@ -52,15 +76,20 @@ const PCOLOpponentModel=(()=>{
     }
     const classify=(observation,table)=>intent.classify(observation,table,geometry,skill);
     function observe(observation,table) {
-      if(observation.actor!==playerIndex||observation.controller!=='human'||observation.guideMode!==guideMode)return null;
-      if(observation.id<=data.lastId)return null;
-      data.lastId=observation.id;data.seen++;
+      if(!observation||observation.actor!==playerIndex||observation.controller!=='human'||observation.practice||
+        observation.guideMode!==guideMode)return null;
+      if(!Number.isSafeInteger(observation.id)||observation.id<=data.lastId||
+        !Array.isArray(observation.potted)||!observation.potted.every(Number.isSafeInteger)||
+        !validLayout(observation.before)||!observation.before.balls.some(b=>b.n===0&&b.active!==false)||
+        (observation.stroke!=null&&(!Array.isArray(observation.stroke)||!observation.stroke.every(Number.isFinite))))return null;
       const evidence=cachedIntent(observation,table)||classify(observation,table);
+      if(evidence.route&&(!Number.isFinite(evidence.factor)||!Number.isFinite(evidence.tolerance)))return null;
+      data.lastId=observation.id;data.seen++;
       if(Number.isFinite(observation.thinkMs)&&observation.thinkMs>=500&&observation.thinkMs<=120000){
         data.tempo.push(observation.thinkMs);if(data.tempo.length>64)data.tempo.shift();
       }
       // All dimensions use before/after opportunity, never the opponent's eventual miss.
-      if(observation.after&&policy){
+      if(policy&&validLayout(observation.after)){
         const state={...table,...observation.before,skill:'strong',skillPlayerIndex:playerIndex,opponentModel:null,opponentSkill:'strong'};
         const after={...state,...observation.after};
         const a=policy.layout(state,geometry),b=policy.layout(after,geometry),legal=!observation.foulCode;
@@ -75,11 +104,10 @@ const PCOLOpponentModel=(()=>{
       }
       data.revision++;
       if(!evidence.route){data.ignored++;return {id:observation.id,used:false,reason:evidence.reason};}
-      const success=observation.potted.includes(evidence.route.targetIndex),weight=.65;
+      const {success,logs,weight}=aimEvidence(observation,evidence);
       for(const c of [data.global,data[evidence.range]]){
         for(let i=0;i<angles.length;i++){
-          const probability=clamp(evidence.tolerance/(Math.sqrt(3)*angles[i]*evidence.factor),.03,.97);
-          const likelihood=weight*Math.log(success?probability:1-probability);
+          const likelihood=.65*logs[i];
           c.slow[i]=.98*c.slow[i]+likelihood;c.recent[i]=.80*c.recent[i]+likelihood;
         }
         c.weight=.98*c.weight+weight;c.attempts++;c.pots+=Number(success);c.fouls+=Number(!!observation.foulCode);
@@ -91,11 +119,16 @@ const PCOLOpponentModel=(()=>{
     return {observe,profile,checkpoint:()=>structuredClone(data)};
   }
   function execution(profile,difficulty,balance=0){
-    const confidence=profile.confidence,base=.0010098,factor={easy:1.5,matched:1,challenge:2/3}[difficulty]||1;
-    const aim=value=>clamp(Math.exp((1-confidence)*Math.log(base)+confidence*Math.log(value)+balance)*factor,.0002,.0128);
+    const confidence=Number.isFinite(profile.confidence)?clamp(profile.confidence,0,1):0;
+    const base=.0010098,factor={easy:1.5,matched:1,challenge:2/3}[difficulty]||1;
+    const offset=Number.isFinite(balance)?clamp(balance,-Math.LN2,Math.LN2):0;
+    const aim=value=>{
+      const angle=Number.isFinite(value)&&value>0?clamp(value,angles[0],angles.at(-1)):base;
+      return clamp(Math.exp((1-confidence)*Math.log(base)+confidence*Math.log(angle)+offset)*factor,.0002,.0128);
+    };
     return {kind:'adaptive-ai',angle:aim(profile.angle),longAngle:aim(profile.longAngle),power:.00972,vertical:.0216,
       difficulty,profileRevision:profile.revision,confidence};
   }
-  return {create,execution};
+  return {create,execution,potLikelihood};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=PCOLOpponentModel;

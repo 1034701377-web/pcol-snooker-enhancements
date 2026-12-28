@@ -1,5 +1,6 @@
 /* Bounded geometric seeds and terminal-position heuristics; legality belongs to the trial. */
 const PCOLSearchGeometry = (() => {
+  const escapes=typeof SnookerEscapes!=='undefined'?SnookerEscapes:require('./escape-lines');
   const distance = (a,b) => Math.hypot(a.x-b.x,a.z-b.z);
   const unit = (a,b) => { const d=distance(a,b); return d>1e-9?{x:(b.x-a.x)/d,z:(b.z-a.z)/d}:null; };
   const radius = b => Number.isFinite(b.r)&&b.r>0?b.r:.026;
@@ -150,6 +151,85 @@ const PCOLSearchGeometry = (() => {
       kind:'safety',targetIndex:t.i,...nomination(state,t.i),softContact:true,label:'物理校准轻贴',
       shot:{direction:unit(cue,t),power:.14,vertical:0,side:0,elevation:0}}));
   }
+  // Signed k is the transverse distance of the target from the ray in ball
+  // diameters. Stop the clearance test at first contact, not past the red.
+  function thinContact(state,cue,target,k){
+    const d=distance(cue,target),r=radius(cue)+radius(target);
+    if(!(d>r)||!(Math.abs(k)<1))return null;
+    const delta=Math.asin(k*r/d),angle=Math.atan2(target.z-cue.z,target.x-cue.x)+delta;
+    const direction={x:Math.cos(angle),z:Math.sin(angle)};
+    const travel=d*Math.cos(delta)-r*Math.sqrt(1-k*k);
+    const contact={x:cue.x+travel*direction.x,z:cue.z+travel*direction.z};
+    if(!clear(state,cue,contact,radius(cue),[cue.i,target.i]))return null;
+    return {direction,contact};
+  }
+  function baulkProbes(state,cue,on,direct){
+    const b=state.bounds,rules=state.rules||{};
+    if(!b||rules.ballOn!==2||rules.inHand||rules.freeBallNominee!=null)return [];
+    const length=b.maxX-b.minX,width=b.maxZ-b.minZ;
+    if(!(width>0&&length>1.5*width))return [];
+    const reds=on.filter(t=>t.n===1&&t.x>b.minX+.55*length&&t.x-cue.x>.18*length);
+    if(!reds.length)return [];
+    const probes=[],centre=reds.reduce((sum,t)=>sum+t.z,0)/reds.length;
+    // Prefer the exposed edge on each side. An approximate tangent only
+    // orders proposals. Native trials decide the rebounds and the leave.
+    const edges=new Map();
+    function edge(sign,thin){
+      const key=sign*thin;
+      if(edges.has(key))return edges.get(key);
+      let best=null;
+      for(const target of reds){
+        const ray=thinContact(state,cue,target,key);if(!ray)continue;
+        const {direction,contact}=ray,normal=unit(contact,target),cut=Math.sqrt(1-key*key);
+        const end={x:contact.x+.15*(direction.x-cut*normal.x),z:contact.z+.15*(direction.z-cut*normal.z)};
+        const free=clear(state,contact,end,radius(cue),[cue.i,target.i]);
+        const priority=sign*(target.z-centre)/width+(free?.5:0);
+        if(!best||priority>best.priority)best={kind:'safety',targetIndex:target.i,priority,direction,baulkProbe:'thin',thin:key,label:'薄红回开球区'};
+      }
+      edges.set(key,best);return best;
+    }
+    function add(route,power,vertical=0){
+      if(!route)return;
+      const {direction,...meta}=route;
+      probes.push({...meta,shot:{direction,power,side:0,vertical,elevation:vertical<0?.025*Math.PI:0}});
+    }
+    // Centre-ball pace was bracketed on the native table. Extra side can
+    // turn an outside clip into a complete miss, especially across the pack.
+    for(const sign of [-1,1])add(edge(sign,.82),.54);
+    const attacks=diverse(direct.filter(r=>!r.plant&&reds.some(t=>t.i===r.targetIndex))).slice(0,2);
+    for(const r of attacks){
+      // Keep the exact pot line and also try pace for the cue to get away.
+      // A full contact needs draw, a fine cut can run off the far cushions.
+      const full=r.cut>.72;
+      add({...r,baulkProbe:'pot',label:'进攻带防守'},full?.57:.47+.12*r.cut,full?-.5:0);
+    }
+    for(const [thin,power] of [[.82,.61],[.945,.46],[.89,.54],[.945,.54]])
+      for(const sign of [-1,1])add(edge(sign,thin),power);
+    return probes;
+  }
+  function returnPace(state,accepted){
+    const b=state.bounds;if(!b)return [];
+    const length=b.maxX-b.minX,baulk=state.dArea?.center?.x??(b.minX+.21*length);
+    const goal=baulk-.04*length,probes=[],lines=new Map();
+    // The same edge may meet a side cushion first or catch another ball.
+    // Only bracket the pace on one observed line with two legal contacts.
+    for(const c of accepted){
+      if(c.baulkProbe!=='thin'||c.shot.side||c.shot.vertical||c.outcome?.score!==0||c.outcome.foulCode||
+          c.outcome.firstHits?.[0]!==c.targetIndex||!Number.isFinite(c.outcome.cue?.x))continue;
+      const key=[c.targetIndex,c.thin,c.shot.direction.x,c.shot.direction.z].join(':');
+      const other=lines.get(key);if(!other){lines.set(key,c);continue;}
+      const [lo,hi]=other.shot.power<c.shot.power?[other,c]:[c,other];
+      const x=lo.outcome.cue.x,y=hi.outcome.cue.x;
+      if(x<=goal||x-y<.08*length||y>b.minX+.62*length)continue;
+      const estimate=lo.shot.power+(hi.shot.power-lo.shot.power)*(x-goal)/(x-y);
+      const power=Math.min(.72,hi.shot.power+.10,estimate);
+      if(Math.min(Math.abs(power-lo.shot.power),Math.abs(power-hi.shot.power))<.012)continue;
+      probes.push({kind:'safety',baulkProbe:'pace',thin:c.thin,targetIndex:c.targetIndex,
+        label:'回程力度校准',parentCandidateId:hi.id,shot:{...hi.shot,power}});
+      if(probes.length===2)break;
+    }
+    return probes;
+  }
   function generate(state) {
     const cue=(state.balls||[]).find(b=>active(b)&&b.n===0);if(!cue)return [];
     const on=targets(state),direct=attackRoutes(state,cue,on),doubles=doubleRoutes(state,cue,on).slice(0,4);
@@ -184,7 +264,11 @@ const PCOLSearchGeometry = (() => {
         result.push({...meta,...nomination(state,route.targetIndex),shot:{direction,power:Math.max(.08,Math.min(.85,draw?base*.9:base+[0,-.1,.1,.2,.04][variant])),side:0,vertical,elevation:vertical<0?.025*Math.PI:0}});
       }
     }
-    return result;
+    // Keep the original opening proposals and ordinary pot lanes first.
+    // At most twelve probes share the existing 36-trial coverage window.
+    const probes=baulkProbes(state,cue,on,direct);
+    for(let i=0;i<probes.length;i++)result.splice(2+3*i,0,probes[i]);
+    return result.slice(0,96);
   }
   function nomination(state,index) {
     if(state.rules?.ballOn!==252)return {};
@@ -235,9 +319,32 @@ const PCOLSearchGeometry = (() => {
         if(sequence.length===depth){for(const target of on)trace(target,sequence);return;}
         for(let w=0;w<4;w++)if(w!==sequence[sequence.length-1])enumerate([...sequence,w]);
       }
-      enumerate([]);if(routes.length)break;
+      enumerate([]);
     }
-    return routes.sort((a,b)=>b.priority-a.priority).slice(0,32);
+    return roundRobin(routes.sort((a,b)=>b.priority-a.priority),r=>r.label).slice(0,32);
+  }
+  function escapeSeeds(state) {
+    const paths=escapes.propose(state,targets(state));
+    const trapped=paths.length>0&&paths.every(p=>!p.direct&&p.length<.08);
+    // If completely enclosed, try several genuine lines to the ball on.
+    // More speed cannot open a corridor before the first contact.
+    const lines=paths.slice(0,trapped?6:18);
+    const seeds=lines.map(({angle,target,rails,route,effort})=>({
+      kind:'escape',targetIndex:target.i,...nomination(state,target.i),label:route==='away'?'贴球打离':'解球路线',
+      route,rails,shot:{direction:{x:Math.cos(angle),z:Math.sin(angle)},
+        power:Math.min(.82,.185+.039*effort+.011*rails),side:0,vertical:0,elevation:0}
+    }));
+    if(!trapped)for(const c of seeds.slice(0,5))for(const side of [-.32,.32])
+      seeds.push({...c,shot:{...c.shot,side}});
+    return seeds;
+  }
+  function approach(state,seed,r) {
+    const cue=state.balls.find(b=>active(b)&&b.n===0);
+    const target=targets(state).find(b=>b.i===seed.targetIndex);
+    if(!cue||!target)return null;
+    const end=r.balls?.find(b=>b.n===0)??r.nextBalls?.find(b=>b.n===0);
+    const path=escapes.approach(cue,target,r.contacts||[],end);
+    return {...path,miss:Math.max(0,path.gap-radius(cue)-radius(target))};
   }
   function generateRecovery(state,options={}) {
     const cue=(state.balls||[]).find(b=>active(b)&&b.n===0);if(!cue)return [];
@@ -368,7 +475,7 @@ const PCOLSearchGeometry = (() => {
   }
   function visibleEdges(state,cue,target) { return edgeVisibility(state,cue,target,false); }
 
-  return {generate,generateRecovery,refine,roundRobin,routeKey,diverse,softContacts,targets,plantRoutes,doubleRoutes,attackRoutes,opportunity,clear,evaluate,positionSectors,transitionGraph,sectorCheck,shadowZones,visibleEdges};
+  return {generate,generateRecovery,escapeSeeds,approach,refine,roundRobin,routeKey,diverse,softContacts,targets,plantRoutes,doubleRoutes,attackRoutes,opportunity,clear,evaluate,positionSectors,transitionGraph,sectorCheck,shadowZones,visibleEdges,thinContact,returnPace};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=PCOLSearchGeometry;
 

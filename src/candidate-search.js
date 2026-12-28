@@ -48,7 +48,7 @@ const PCOLSearch=(()=>{
       const clearWatchdog=schedule.setWatchdog(stallLimitMs,()=>stop('wall-limit','no-progress'));
       const cooperate=()=>job.reason?false:schedule.checkpoint();
       const accepted=[],cache=new Map(),outcomes=new Map(),evaluations=new Map(),sampled=new Map(),durations=[],stages=[];
-      const plannedSamples=new Set();
+      const plannedSamples=new Set(),missedLines=new Map();
       const counts={generated:0,tried:0,completed:0,incomplete:0,rejected:0,reused:0,recovery:0,refined:0,development:0,riskTrials:0,riskPlanned:0,riskCompleted:0,boundaryTrials:0,branchTrials:0,branchCompleted:0,branchRootsPlanned:0,branchRootsTried:0,branchRootsCompleted:0,trialLimits:{},reasons:{ruling:0,foul:0,miss:0}};
       const current=()=>{try{return liveFingerprint!==undefined?trial.fingerprint()===liveFingerprint:JSON.stringify(trial.snapshot())===fingerprint;}catch(_){return false;}};
       const available=(reserve=0)=>!job.reason&&deadline-schedule.now()>reserve;
@@ -78,6 +78,7 @@ const PCOLSearch=(()=>{
           points:v.score||0,components:{netPoints:e.netPoints??e.features?.netPoints??null,immediateCost:e.immediateCost??e.features?.immediateCost??null,
             futureValue:e.futureValue??e.features?.futureValue??null,terminalValue:e.terminalValue??e.features?.terminalValue??null},
           opponentSnookered:e.features?.opponentSnookered??null,selfSnookered:e.features?.selfSnookered??null,
+          safeMiss:!!e.features?.safeMiss,costlyMiss:!!e.features?.costlyMiss,protectedReturn:!!e.features?.protectedReturn,
           scoreBeforeBranches:e.score,branchDelta:0,scoreAfterBranches:e.score,continuation:{status:'unassessed',trials:0}};
       }
       const context=policy?.analyze(state);
@@ -131,8 +132,18 @@ const PCOLSearch=(()=>{
           if(r.status!=='complete'){counts.incomplete++;continue;}
           counts.completed++;cache.set(k,r);
           if(!r.adjudication||!r.nextBalls){counts.rejected++;counts.reasons.ruling++;continue;}
-          // Only settled legal nominal strokes may be executed; sampled fouls still count as risk.
-          if(r.adjudication.foulCode){counts.rejected++;counts.reasons.foul++;continue;}
+          // Fouls never enter the legal pool or continuation tree. Retain
+          // settled attempts separately in case a snooker defeats every line.
+          if(r.adjudication.foulCode){
+            counts.rejected++;counts.reasons.foul++;
+            if(!accepted.length&&!missedLines.has(k)&&geometry.approach&&Array.isArray(r.nextBalls)&&
+                Number.isFinite(r.adjudication.score)&&r.adjudication.score<0&&Array.isArray(r.stroke)&&
+                r.stroke.length===8&&r.stroke.every(Number.isFinite)&&!r.reviewReasons?.length){
+              const path=geometry.approach(state,seed,r);
+              if(path&&Number.isFinite(path.miss))missedLines.set(k,{seed,r,path});
+            }
+            continue;
+          }
           if(seed.kind==='attack'&&!r.potted?.some(i=>i===seed.targetIndex||i===seed.potTargetIndex))counts.reasons.miss++;
           const e=evaluate(seed,r),cue=r.nextBalls.find(b=>b.n===0),v=r.adjudication;
           let effect=e.features?.effect||policy?.classify?.(state,seed,r,geometry)||(v.score>0?'attack':'contain');
@@ -153,6 +164,44 @@ const PCOLSearch=(()=>{
           if(stopAfterLegal)break;
         }
       }
+      function rankedAttempts(){
+        const cost=({r,path,seed})=>{
+          // Prefer a good-faith near hit to an arbitrary low-penalty foul.
+          const code=r.adjudication.foulCode;
+          const repeated=(options.failureEvidence||[]).filter(f=>f.shot&&f.targetIndex===seed.targetIndex&&
+            sameDirection(f.shot.direction,seed.shot.direction)&&Math.abs(f.shot.power-seed.shot.power)<.04).length;
+          return path.miss + .04*Math.max(4,-r.adjudication.score) + .08*repeated +
+            (code&(8|16|32|128|256)?1:0) + ((code&2) ? .045 : 0);
+        };
+        return [...missedLines.values()].sort((a,b)=>cost(a)-cost(b));
+      }
+      function corrections(){
+        const result=[];
+        for(const {seed,path} of rankedAttempts().slice(0,6)){
+          const {direction}=seed.shot;
+          if(!path.correction||Math.abs(path.correction)>.17||path.travelled<.1)continue;
+          for(const fraction of [1,.65,1.3]){
+            const a=Math.atan2(direction.z,direction.x)+fraction*path.correction;
+            result.push({kind:'escape',targetIndex:seed.targetIndex,nominatedColour:seed.nominatedColour,
+              label:'解球偏差修正',shot:{...seed.shot,direction:{x:Math.cos(a),z:Math.sin(a)}}});
+          }
+        }
+        return result;
+      }
+      function bestAttempt(){
+        const {seed,r,path}=rankedAttempts()[0],v=r.adjudication;
+        const cue=r.nextBalls.find(b=>b.n===0),score=v.score;
+        // The execution layer still applies exactly one independent skill
+        // sample. Never turn a failed trial into a legal result on paper.
+        return {id:'escape-attempt',kind:'escape',effect:'escape',label:'尽力解球',forcedEscape:true,
+          shot:seed.shot,targetIndex:seed.targetIndex,nominatedColour:seed.nominatedColour,
+          stroke:r.stroke,actual:r.compiled?.actual,skill:descriptor(seed),intentMet:false,
+          score,nominalScore:score,features:{attempt:true,closestApproach:path.miss,rails:path.rails},
+          risk:{samples:0,coverage:'unassessed'},evidence:{nominal:evidence(r,{score}),samples:[]},
+          outcome:{score,foulCode:v.foulCode,potted:r.potted,firstHits:r.firstHits,nextBallOn:v.nextBallOn,
+            continueBreak:false,nominatedColour:rules.ballOn===252?v.ballOnUsed:rules.nominatedColour,
+            cue:cue&&{x:cue.x,y:cue.y,z:cue.z},simulatedSeconds:r.simulatedSeconds}};
+      }
       const routeKey=c=>geometry.routeKey?geometry.routeKey(c):[c.kind,c.targetIndex,c.pocketIndex,c.nominatedColour].join(':');
       function shortlist(count,fresh=false) {
         // This is a proposal queue, not a ranking of sampled and nominal values.
@@ -161,9 +210,26 @@ const PCOLSearch=(()=>{
         for(const c of sorted)if(c.executionRepair?.goalVerified&&!preferred.has(routeKey(c)))preferred.set(routeKey(c),c);
         const proposed=[...new Set(sorted.map(c=>preferred.get(routeKey(c))||c))];
         const chosen=[],routes=new Set(),targets=new Set();
-        const add=c=>{if(c&&chosen.length<count&&!routes.has(routeKey(c))){chosen.push(c);routes.add(routeKey(c));targets.add(c.targetIndex);}};
+        const add=(c,differentLeave=false)=>{if(c&&chosen.length<count&&!chosen.includes(c)&&(differentLeave||!routes.has(routeKey(c)))){
+          chosen.push(c);routes.add(routeKey(c));targets.add(c.targetIndex);}};
         add(proposed[0]);add(proposed.find(c=>c.outcome.score>0));
+        // A different pace on the same pot lane can hand over a very
+        // different table. Reserve paired trials for contrasting leaves,
+        // never score a shot for the way its seed was generated.
+        const longReturn=c=>c.features?.longReturn&&!c.features.costlyMiss;
+        const runningPot=c=>c.kind==='attack'&&c.outcome.score>0&&c.features?.twoWayPotential&&c.features.cueBaulk>=.58;
+        if(count>=4)add(proposed.find(c=>c.features?.opponentSnookered&&c.features.hasDirectHit===false));
         add(proposed.find(c=>['snooker','contain'].includes(c.effect)));
+        if(count>=4||fresh){
+          if(!chosen.some(longReturn))add(sorted.find(longReturn),true);
+          if(!chosen.some(runningPot))add(sorted.find(runningPot),true);
+          // When a pack-edge return is the best defence, also test a
+          // different edge or pace. A scratch on one line must not rule
+          // out every leave on the same red.
+          const other=sorted.filter(c=>longReturn(c)&&!chosen.includes(c));
+          if(chosen.some(longReturn)&&!chosen.some(c=>c.outcome.score>0))
+            add(other.find(c=>!targets.has(c.targetIndex))||other[0],true);
+        }
         for(const c of proposed)if(!targets.has(c.targetIndex))add(c);
         for(const c of proposed)add(c);
         // Once independent routes are covered, a refinement can challenge its parent.
@@ -177,7 +243,8 @@ const PCOLSearch=(()=>{
         const safeMisses=rows.filter(r=>r.features?.safeMiss===true).length;
         const costlyMisses=rows.filter(r=>r.features?.costlyMiss===true).length;
         const hasFoul=rows.some(r=>r.result.adjudication.foulCode);
-        const twoWay=!!(rows.some(row=>row.result.adjudication.score>0)&&!hasFoul&&costlyMisses===0&&safeMisses>0);
+        const pots=rows.filter(row=>row.result.adjudication.score>0).length;
+        const twoWay=pots>0&&!hasFoul&&costlyMisses===0&&safeMisses>0&&safeMisses+pots===n;
         const effectiveDownside=downside,twoWayBonus=0;
         c.score=combined.score;
         c.features={...c.features,twoWay,safeMissRate:safeMisses/n,costlyMissRate:costlyMisses/n,twoWayBonus};
@@ -185,7 +252,7 @@ const PCOLSearch=(()=>{
         c.evidence[indices?'comparisonExecution':'execution']={score:c.score,sampleCount:n,sampleIndices:rows.map(row=>row.evidence.sampleIndex),availableSamples:sampled.get(c.id).length,coverage:n>=samples?'complete':'partial',sampleDesign:'common stratified three-axis pairs; additional pairs change error direction'};
         c.evidence.aggregation={source:'execution-samples',mean,downside,effectiveDownside,twoWayBonus,riskPreference,finalScore:c.score};
         c.risk={...c.risk,samples:n,incomplete:sampled.get(c.id).incomplete||0,legalRate:rows.filter(r=>!r.result.adjudication.foulCode).length/n,
-          potRate:rows.filter(r=>r.result.adjudication.score>0).length/n,foulRate:rows.filter(r=>r.result.adjudication.foulCode).length/n,
+          potRate:pots/n,foulRate:rows.filter(r=>r.result.adjudication.foulCode).length/n,
           safeMissRate:safeMisses/n,costlyMissRate:costlyMisses/n,twoWay,
           meanScore:mean,downside,confidence:'limited',interpretation:'execution samples, not calibrated probabilities'};
       }
@@ -314,19 +381,32 @@ const PCOLSearch=(()=>{
         };
         // Cover real opportunities before spending on a visit plan's refinements.
         await stage('coverage',()=>explore(baseSeeds,Math.min(36,maxCandidates),reserve('primary')));
+        if(!accepted.length&&geometry.escapeSeeds&&available()&&counts.tried<maxCandidates){
+          // Try real cushion angles and narrow exits before investing in
+          // position or break-building. Corrections use pre-contact error.
+          const lines=geometry.escapeSeeds(state);
+          counts.recovery+=lines.length;
+          await stage('escape-lines',()=>explore(lines.slice(0,8),8,0,true));
+          if(!accepted.length&&available())await stage('escape-correction',()=>explore(corrections(),10,0,true));
+          if(!accepted.length&&available())await stage('escape-variants',()=>explore(lines.slice(8),20,0,true));
+          if(!accepted.length&&available())await stage('escape-fine',()=>explore(corrections(),10,0,true));
+        }
+        const pace=geometry.returnPace?.(state,accepted)||[];
         if(plan&&available(reserve('fallback'))){
           const intents=[plan.primaryIntent,plan.fallbackIntent];
           for(const c of shortlist(3))if(c.intent&&!intents.some(i=>i.task===c.intent.task&&i.targetId===c.intent.targetId))intents.push(c.intent);
           const groups=intents.map(intent=>intentSeeds(intent).map(c=>({...c,intent:{...intent,targetId:c.targetIndex}})));
           const directed=[];
           for(let i=0;i<Math.max(0,...groups.map(g=>g.length));i++)for(const group of groups)if(group[i])directed.push(group[i]);
+          directed.splice(4,0,...pace);
           await stage('position-options',()=>explore(directed,18,reserve('fallback')));
-        }
+        }else if(pace.length&&available(reserve('fallback')))
+          await stage('return-pace',()=>explore(pace,2,reserve('fallback')));
         // Validate early proposals before refinement; their evidence stays eligible.
         await stage('route-evidence',()=>risk(shortlist(4),reserve('coverage')));
         if(development&&available(reserve()))await stage('development',async()=>{const seeds=development.generate(state,geometry);counts.development=seeds.length;await explore(geometry.diverse?geometry.diverse(seeds):seeds,8,reserve());});
         if(geometry.softContacts&&available(reserve()))await stage('soft-control',()=>softControls(reserve()));
-        if(!accepted.some(c=>!c.outcome.foulCode)&&geometry.generateRecovery&&available(reserve()))await stage('recovery',async()=>{const seeds=geometry.generateRecovery(state);counts.recovery=seeds.length;await explore(seeds,18,reserve());});
+        if(!accepted.length&&geometry.generateRecovery&&available(reserve()))await stage('recovery',async()=>{const seeds=geometry.generateRecovery(state);counts.recovery+=seeds.length;await explore(seeds,18,reserve());});
         if(!accepted.length&&geometry.generateRecovery&&available())await stage('multi-cushion-recovery',async()=>{const seeds=geometry.generateRecovery(state,{multiCushion:true});counts.recovery+=seeds.length;await explore(seeds,maxCandidates-counts.tried,0,true);});
         if(geometry.refine&&available(reserve('coverage')))await stage('refinement',async()=>{
           const parents=[],routes=new Set();
@@ -350,7 +430,8 @@ const PCOLSearch=(()=>{
         const riskReserve=continuation?Math.min(5000,Math.max(0,deadline-schedule.now())*.2):0;
         let contenders=accepted.filter(c=>(sampled.get(c.id)?.length||0)>=samples&&samples>0).sort((a,b)=>b.score-a.score);
         // A new independent route or repaired stroke may challenge the tested pool.
-        const fresh=shortlist(2,true).filter(c=>!contenders.length||c.nominalScore>=contenders[0].score||c.executionRepair?.goalVerified);
+        const fresh=shortlist(2,true).filter(c=>!contenders.length||c.nominalScore>=contenders[0].score||c.executionRepair?.goalVerified||
+          c.features.protectedReturn&&contenders[0].risk.potRate===0&&!contenders[0].risk.safeMissRate);
         if(fresh.length)await stage('risk',()=>risk(fresh,riskReserve));
         contenders=accepted.filter(c=>(sampled.get(c.id)?.length||0)>=samples&&samples>0).sort((a,b)=>b.score-a.score);
         let comparedPair=[];
@@ -362,8 +443,11 @@ const PCOLSearch=(()=>{
             if(target>samples){comparedPair=pair;await stage('decision-evidence',()=>risk(pair,riskReserve,target));}
           }
         }
-        // Every earlier verified stroke stays eligible, even if its refined replacement fails.
-        const verified=accepted.filter(c=>(sampled.get(c.id)?.length||0)>0);
+        // A timed-out third line must not erase another stroke's measured
+        // foul by shrinking the shared comparison to its favourable half.
+        const tested=accepted.filter(c=>(sampled.get(c.id)?.length||0)>0);
+        const paired=tested.filter(c=>sampled.get(c.id).filter(r=>r.evidence.sampleIndex<samples).length===samples);
+        const verified=paired.length?paired:tested;
         const comparable=verified.length?verified:shortlist(4);
         const commonIndices=verified.length?sampled.get(verified[0].id).map(row=>row.evidence.sampleIndex).filter(i=>i<samples&&verified.every(c=>sampled.get(c.id).some(row=>row.evidence.sampleIndex===i))):[];
         for(const c of comparable) {
@@ -377,6 +461,10 @@ const PCOLSearch=(()=>{
         schedule.checkWatchdogs();
         let status=job.reason||(schedule.now()>=deadline?'budget-exhausted':counts.tried>=maxCandidates?'candidate-limit':'complete');
         if(!current())status='stale';
+        if(!comparable.length&&missedLines.size&&!['stale','cancelled','wall-limit'].includes(status)){
+          comparable.push(bestAttempt());
+          Object.assign(searchIntent,{fallbackTriggered:true,used:'escape',reason:'no-clean-contact',attempts:missedLines.size});
+        }
         if(!comparable.length&&!['stale','cancelled','wall-limit'].includes(status))status='no-candidates';
         const sorted=durations.slice().sort((a,b)=>a-b),quantile=q=>sorted.length?Math.round(sorted[Math.min(sorted.length-1,Math.floor((sorted.length-1)*q))]):null;
         counts.trialMs={count:sorted.length,median:quantile(.5),p90:quantile(.9)};
